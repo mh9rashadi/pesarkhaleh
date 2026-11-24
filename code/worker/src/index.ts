@@ -125,7 +125,29 @@ export class Hub extends DurableObject<Env> {
     if (q.length) await this.ctx.storage.put("dibiQueue", []);
     return q;
   }
+
+  // دیبی access panel (2026-11-24): the owner grants/revokes users from inside the bot.
+  //   dibiUsers    = users with access (added on top of env DIBI_ALLOWED_USERS)
+  //   dibiPending  = users who asked for access and are waiting for the owner
+  //   dibiKnown    = everyone who has talked to the bot (so the owner can add by @username)
+  async dibiGet(key: "dibiUsers" | "dibiPending" | "dibiKnown"): Promise<Record<string, DibiUser>> {
+    return (await this.ctx.storage.get<Record<string, DibiUser>>(key)) ?? {};
+  }
+
+  async dibiPut(key: "dibiUsers" | "dibiPending" | "dibiKnown", id: number, u: DibiUser | null): Promise<boolean> {
+    const all = await this.dibiGet(key);
+    const had = String(id) in all;
+    if (u) all[id] = u; else delete all[id];
+    if (key === "dibiKnown") {
+      const ids = Object.keys(all);
+      if (ids.length > 2000) for (const k of ids.slice(0, ids.length - 2000)) delete all[k];
+    }
+    await this.ctx.storage.put(key, all);
+    return had;
+  }
 }
+
+type DibiUser = { name: string; username?: string; at: number; denied?: boolean };
 
 type DibiItem = { chat_id: number; message_id: number; text?: string; fail?: string };
 
@@ -270,6 +292,11 @@ export default {
     // دیبی runs here, not on the laptop (2026-11-17, owner: the bot must work without his laptop).
     if (url.pathname === "/dibi/webhook" && req.method === "POST") return dibiWebhook(req, env, ctx);
     if (url.pathname === "/dibi/sx" && req.method === "POST") return dibiSoniox(req, env, ctx);
+    // Access-panel setup (2026-11-24): POST /dibi/setup (auth: Bearer LAPTOP_SECRET), run once after deploy.
+    if (url.pathname === "/dibi/setup" && req.method === "POST") {
+      if (req.headers.get("Authorization") !== `Bearer ${env.LAPTOP_SECRET}`) return new Response("forbidden", { status: 403 });
+      return Response.json(await dibiSetup(req, env));
+    }
     // Test hook for the long-text path: POST /dibi/test-long {"chat","text"} (auth: Bearer LAPTOP_SECRET).
     if (url.pathname === "/dibi/test-long" && req.method === "POST") {
       if (req.headers.get("Authorization") !== `Bearer ${env.LAPTOP_SECRET}`) return new Response("forbidden", { status: 403 });
@@ -433,22 +460,32 @@ async function dibiWebhook(req: Request, env: Env, _ctx: ExecutionContext): Prom
     return new Response("forbidden", { status: 403 });
   }
   const u = (await req.json()) as any;
+  const h = hub(env);
+  const ownerId = Number(env.TG_OWNER_ID);
+  if (u.callback_query) {
+    if (await h.claimKey("u" + u.update_id)) await dibiCallback(env, u.callback_query, ownerId);
+    return new Response("ok");
+  }
   const m = u.message;
   if (!m?.chat) return new Response("ok");
-  const h = hub(env);
   if (!(await h.claimKey("u" + u.update_id))) return new Response("ok"); // Telegram retry
-  const ownerId = Number(env.TG_OWNER_ID);
-  const users = ids(env.DIBI_ALLOWED_USERS || env.TG_OWNER_ID);
-  const chats = ids(env.DIBI_ALLOWED_CHATS);
-  const allowed = users.has(m.from?.id) || chats.has(m.chat.id);
   const priv = m.chat.type === "private";
+  if (priv && m.from && m.from.id !== ownerId) await h.dibiPut("dibiKnown", m.from.id, dibiUserOf(m.from));
+  const users = ids(env.DIBI_ALLOWED_USERS || env.TG_OWNER_ID);
+  const granted = await h.dibiGet("dibiUsers");
+  const chats = ids(env.DIBI_ALLOWED_CHATS);
+  const allowed = users.has(m.from?.id) || String(m.from?.id) in granted || chats.has(m.chat.id);
   const thread = m.is_topic_message ? m.message_thread_id : 0;
   const text = (m.text || "").trim();
 
+  // Owner's admin panel (private chat only). Forwarded voices still get transcribed below.
+  if (priv && m.from?.id === ownerId && !audioOf(m) && (await dibiAdmin(env, m, text))) return new Response("ok");
+
   if (priv && /^\/(start|help)\b/.test(text)) {
-    await dibiReply(env, m.chat.id, m.message_id, 0, allowed
-      ? "سلام! من دیبی‌ام 🎙️ ویس، فایل صوتی یا ویدیو‌مسیج بفرست، متنش رو برات می‌نویسم.\nتو گروه هم اگه منو اضافه کنی، ویس‌ها رو خودم می‌نویسم؛ یا روی یه ویس ریپلای کن و منو منشن کن."
-      : "سلام! این ربات شخصیه و فقط برای صاحبش کار می‌کنه.");
+    if (!allowed) { await dibiAskAccess(env, m, ownerId); return new Response("ok"); }
+    await dibiReply(env, m.chat.id, m.message_id, 0,
+      "سلام! من دیبی‌ام 🎙️ ویس، فایل صوتی یا ویدیو‌مسیج بفرست، متنش رو برات می‌نویسم.\nتو گروه هم اگه منو اضافه کنی، ویس‌ها رو خودم می‌نویسم؛ یا روی یه ویس ریپلای کن و منو منشن کن."
+      + (m.from?.id === ownerId ? "\n\n👑 پنل مدیریت آدم‌ها: /panel" : ""));
     return new Response("ok");
   }
 
@@ -460,7 +497,7 @@ async function dibiWebhook(req: Request, env: Env, _ctx: ExecutionContext): Prom
   }
   if (!target) return new Response("ok");
   if (!allowed) {
-    if (priv) await dibiReply(env, m.chat.id, m.message_id, 0, "این ربات شخصیه و فقط برای صاحبش کار می‌کنه.");
+    if (priv) await dibiAskAccess(env, m, ownerId);
     return new Response("ok");
   }
 
@@ -509,6 +546,199 @@ async function dibiWebhook(req: Request, env: Env, _ctx: ExecutionContext): Prom
     await dibiDeliver(env, { chat: m.chat.id, msg: target.message_id, thread, ownerPost, fail: err });
   }
   return new Response("ok");
+}
+
+// ── دیبی access panel (2026-11-24) ────────────────────────────────────────────────────────────────────────
+// The owner manages who may use Dibi from his private chat with the bot:
+//   /panel             list of users with access + pending requests, with ❌ / ✅ buttons
+//   /add <id|@user>    grant · /remove <id|@user> revoke
+//   send a numeric id, an @username, a contact, or forward any message from the person → a card with a button
+// Strangers who /start or send a voice get «request sent»; the owner gets a card with ✅ / 🚫.
+// Users in env DIBI_ALLOWED_USERS stay allowed and are shown as fixed (no button).
+const dibiUserOf = (f: any): DibiUser => ({
+  name: [f.first_name, f.last_name].filter(Boolean).join(" ") || String(f.id),
+  ...(f.username && { username: f.username }), at: Date.now(),
+});
+const dibiLabel = (id: number | string, u?: DibiUser) =>
+  `${u?.name || "بی‌نام"}${u?.username ? " @" + u.username : ""} — ${id}`;
+
+async function dibiFind(env: Env, arg: string): Promise<{ id: number; u?: DibiUser } | null> {
+  const h = hub(env);
+  const lists = [await h.dibiGet("dibiUsers"), await h.dibiGet("dibiPending"), await h.dibiGet("dibiKnown")];
+  if (/^\d{4,15}$/.test(arg)) {
+    const id = Number(arg);
+    for (const l of lists) if (l[id]) return { id, u: l[id] };
+    const c = await dtg(env, "getChat", { chat_id: id });
+    return { id, u: c.ok && c.result.type === "private" ? dibiUserOf(c.result) : undefined };
+  }
+  const name = arg.replace(/^@/, "").toLowerCase();
+  if (!/^\w{4,32}$/.test(name)) return null;
+  for (const l of lists) for (const [id, u] of Object.entries(l)) if (u.username?.toLowerCase() === name) return { id: Number(id), u };
+  return null;
+}
+
+async function dibiCard(env: Env, chat: number, id: number, u?: DibiUser, head = "") {
+  const has = ids(env.DIBI_ALLOWED_USERS).has(id) || String(id) in (await hub(env).dibiGet("dibiUsers"));
+  await dtg(env, "sendMessage", {
+    chat_id: chat,
+    text: `${head}👤 ${dibiLabel(id, u)}\nوضعیت: ${has ? "✅ دسترسی دارد" : "⛔️ دسترسی ندارد"}`,
+    reply_markup: { inline_keyboard: [[has
+      ? { text: "❌ گرفتن دسترسی", callback_data: `r:${id}` }
+      : { text: "✅ دادن دسترسی", callback_data: `g:${id}` }]] },
+  });
+}
+
+async function dibiPanel(env: Env): Promise<{ text: string; reply_markup: unknown }> {
+  const h = hub(env);
+  const users = await h.dibiGet("dibiUsers");
+  const pending = Object.entries(await h.dibiGet("dibiPending")).filter(([, u]) => !u.denied);
+  const fixed = [...ids(env.DIBI_ALLOWED_USERS)].filter((x) => x !== Number(env.TG_OWNER_ID) && !(String(x) in users));
+  const lines = ["👥 مدیریت آدم‌های دیبی", ""];
+  const ue = Object.entries(users);
+  lines.push(`✅ دسترسی دارن (${ue.length + fixed.length}):`);
+  for (const [id, u] of ue) lines.push("• " + dibiLabel(id, u));
+  for (const id of fixed) lines.push("• " + id + " (ثابت در تنظیمات)");
+  if (!ue.length && !fixed.length) lines.push("— هنوز کسی نیست");
+  if (pending.length) {
+    lines.push("", `⏳ در انتظار تأیید (${pending.length}):`);
+    for (const [id, u] of pending) lines.push("• " + dibiLabel(id, u));
+  }
+  lines.push("", "➕ برای اضافه کردن: آیدی عددی یا @یوزرنیم رو بفرست، یه پیام ازش فوروارد کن، یا کانتکتش رو بفرست.",
+    "دستورها: /add آیدی · /remove آیدی");
+  const kb: unknown[][] = [];
+  for (const [id, u] of ue) kb.push([{ text: `❌ ${u.name}`.slice(0, 60), callback_data: `r:${id}:p` }]);
+  for (const [id, u] of pending) kb.push([
+    { text: `✅ ${u.name}`.slice(0, 40), callback_data: `g:${id}:p` },
+    { text: "🚫 رد", callback_data: `x:${id}:p` },
+  ]);
+  kb.push([{ text: "🔄 تازه کردن", callback_data: "p" }]);
+  return { text: lines.join("\n"), reply_markup: { inline_keyboard: kb } };
+}
+
+// Owner messages in private chat. Returns true if it was an admin action.
+async function dibiAdmin(env: Env, m: any, text: string): Promise<boolean> {
+  const chat = m.chat.id;
+  const say = (t: string) => dtg(env, "sendMessage", { chat_id: chat, text: t });
+  if (/^\/(panel|users)\b/.test(text) || /^(پنل|آدم‌ها|آدما)$/.test(text)) {
+    await dtg(env, "sendMessage", { chat_id: chat, ...(await dibiPanel(env)) });
+    return true;
+  }
+  const fo = m.forward_origin;
+  if (fo) {
+    if (fo.type === "user") { const u = dibiUserOf(fo.sender_user); await dibiCard(env, chat, fo.sender_user.id, u); }
+    else await say("این آدم فوروارد پیامش رو بسته و تلگرام آیدیش رو به ربات نمی‌ده 😕\nبگو خودش به دیبی /start بزنه؛ درخواستش برات میاد و با یه دکمه تأییدش می‌کنی.");
+    return true;
+  }
+  if (m.contact) {
+    if (m.contact.user_id) await dibiCard(env, chat, m.contact.user_id, { name: [m.contact.first_name, m.contact.last_name].filter(Boolean).join(" "), at: Date.now() });
+    else await say("این کانتکت تلگرام نداره یا آیدیش معلوم نیست.");
+    return true;
+  }
+  const cmd = text.match(/^\/(add|remove|del)(?:@\w+)?\s*(\S*)/);
+  const bare = !cmd && /^(@\w{4,32}|\d{4,15})$/.test(text) ? text : "";
+  if (!cmd && !bare) return false;
+  const arg = cmd ? cmd[2] : bare;
+  if (!arg) { await say("بعد از دستور آیدی عددی یا @یوزرنیم رو بنویس. مثلاً: /add 123456789"); return true; }
+  const f = await dibiFind(env, arg);
+  if (!f) {
+    await say(`«${arg}» رو پیدا نکردم. ربات فقط کسایی رو با یوزرنیم می‌شناسه که یه بار بهش پیام داده باشن.\nبگو به دیبی /start بزنه، یا یه پیام ازش برام فوروارد کن، یا آیدی عددیش رو بفرست.`);
+    return true;
+  }
+  if (cmd && cmd[1] === "add") await dibiGrant(env, f.id, f.u, true);
+  else if (cmd) await dibiRevoke(env, f.id, true);
+  else await dibiCard(env, chat, f.id, f.u);
+  return true;
+}
+
+async function dibiGrant(env: Env, id: number, u: DibiUser | undefined, tell: boolean) {
+  const h = hub(env);
+  const known = u || (await h.dibiGet("dibiPending"))[id] || (await h.dibiGet("dibiKnown"))[id] || { name: String(id), at: 0 };
+  await h.dibiPut("dibiUsers", id, { name: known.name, ...(known.username && { username: known.username }), at: Date.now() });
+  await h.dibiPut("dibiPending", id, null);
+  const r = await dtg(env, "sendMessage", { chat_id: id, text: "✅ دسترسی‌ات به دیبی فعال شد 🎙️\nویس، فایل صوتی یا ویدیومسیج بفرست، متنش رو برات می‌نویسم." });
+  if (tell) await dtg(env, "sendMessage", { chat_id: Number(env.TG_OWNER_ID),
+    text: `✅ دسترسی داده شد: ${dibiLabel(id, known)}` + (r.ok ? "" : "\n(هنوز به دیبی /start نزده، برای همین خبرش نکردم. هر وقت بزنه کار می‌کنه.)") });
+  return known;
+}
+
+async function dibiRevoke(env: Env, id: number, tell: boolean) {
+  const had = await hub(env).dibiPut("dibiUsers", id, null);
+  const fixed = ids(env.DIBI_ALLOWED_USERS).has(id);
+  if (tell) await dtg(env, "sendMessage", { chat_id: Number(env.TG_OWNER_ID), text: fixed
+    ? `⚠️ ${id} توی تنظیمات Worker (DIBI_ALLOWED_USERS) ثابت شده؛ از اونجا باید برداشته بشه.`
+    : had ? `❌ دسترسی ${id} گرفته شد.` : `${id} از قبل دسترسی نداشت.` });
+  return { had, fixed };
+}
+
+// A stranger wants to use Dibi: record the request once and send the owner a card.
+async function dibiAskAccess(env: Env, m: any, ownerId: number) {
+  const h = hub(env);
+  const p = (await h.dibiGet("dibiPending"))[m.from.id];
+  if (p?.denied) { await dibiReply(env, m.chat.id, m.message_id, 0, "این ربات شخصیه و فقط برای آدم‌های تأییدشده کار می‌کنه."); return; }
+  if (p) { await dibiReply(env, m.chat.id, m.message_id, 0, "⏳ درخواستت قبلاً برای صاحب ربات فرستاده شده؛ بعد از تأیید خبرت می‌کنم."); return; }
+  const u = dibiUserOf(m.from);
+  await h.dibiPut("dibiPending", m.from.id, u);
+  await dibiReply(env, m.chat.id, m.message_id, 0, "سلام! این ربات شخصیه 🙂 درخواست دسترسی‌ات برای صاحبش فرستاده شد؛ بعد از تأیید خبرت می‌کنم.");
+  await dtg(env, "sendMessage", {
+    chat_id: ownerId, text: `🔔 درخواست دسترسی به دیبی\n👤 ${dibiLabel(m.from.id, u)}`,
+    reply_markup: { inline_keyboard: [[
+      { text: "✅ دادن دسترسی", callback_data: `g:${m.from.id}` },
+      { text: "🚫 رد", callback_data: `x:${m.from.id}` },
+    ]] },
+  });
+}
+
+async function dibiCallback(env: Env, q: any, ownerId: number) {
+  const answer = (t: string) => dtg(env, "answerCallbackQuery", { callback_query_id: q.id, text: t });
+  if (q.from?.id !== ownerId) { await answer("فقط صاحب ربات می‌تونه."); return; }
+  const [act, sid, from] = String(q.data || "").split(":");
+  const id = Number(sid);
+  const msg = q.message;
+  let toast = "";
+  let cardText = "";
+  if (act === "g" && id) {
+    const u = await dibiGrant(env, id, undefined, false);
+    toast = "دسترسی داده شد ✅"; cardText = `✅ دسترسی داده شد\n👤 ${dibiLabel(id, u)}`;
+  } else if (act === "r" && id) {
+    const { had, fixed } = await dibiRevoke(env, id, false);
+    toast = fixed ? "این آیدی در تنظیمات Worker ثابت است" : had ? "دسترسی گرفته شد ❌" : "از قبل دسترسی نداشت";
+    cardText = fixed ? "" : `❌ دسترسی گرفته شد — ${id}`;
+  } else if (act === "x" && id) {
+    const h = hub(env);
+    const u = (await h.dibiGet("dibiPending"))[id];
+    await h.dibiPut("dibiPending", id, { ...(u || { name: String(id), at: Date.now() }), denied: true });
+    toast = "درخواست رد شد"; cardText = `🚫 درخواست رد شد\n👤 ${dibiLabel(id, u)}`;
+  }
+  await answer(toast);
+  if (!msg) return;
+  if (act === "p" || from === "p") {
+    await dtg(env, "editMessageText", { chat_id: msg.chat.id, message_id: msg.message_id, ...(await dibiPanel(env)) });
+  } else if (cardText) {
+    await dtg(env, "editMessageText", { chat_id: msg.chat.id, message_id: msg.message_id, text: cardText,
+      reply_markup: { inline_keyboard: [[act === "g"
+        ? { text: "❌ گرفتن دسترسی", callback_data: `r:${id}` }
+        : { text: "✅ دادن دسترسی", callback_data: `g:${id}` }]] } });
+  }
+}
+
+// One-time setup after deploy: webhook must also deliver callback_query (the panel buttons).
+async function dibiSetup(req: Request, env: Env) {
+  const owner = Number(env.TG_OWNER_ID);
+  const hook = await dtg(env, "setWebhook", {
+    url: new URL("/dibi/webhook", req.url).toString(), secret_token: await dibiSecret(env),
+    allowed_updates: ["message", "callback_query"],
+  });
+  const cmds = await dtg(env, "setMyCommands", { commands: [{ command: "start", description: "شروع" }] });
+  const own = await dtg(env, "setMyCommands", {
+    scope: { type: "chat", chat_id: owner },
+    commands: [
+      { command: "panel", description: "مدیریت آدم‌ها" },
+      { command: "add", description: "دادن دسترسی: /add آیدی یا @یوزرنیم" },
+      { command: "remove", description: "گرفتن دسترسی: /remove آیدی" },
+      { command: "start", description: "شروع" },
+    ],
+  });
+  return { hook, cmds, own };
 }
 
 async function dibiSoniox(req: Request, env: Env, _ctx: ExecutionContext): Promise<Response> {
