@@ -18,6 +18,7 @@ export interface Env {
   DIBI_ALLOWED_CHATS?: string; // chats where every sender is served
   DIBI_OWNER_POST_CHATS?: string; // default TG_GROUP_ID (پسرخاله group)
   HOOSH_AUTH_TOKEN?: string; // company HooshCode (GLM) key: summaries for Dibi's long transcripts (2026-11-17)
+  DIBI_SMS_KEY?: string; // shop (2026-11-27): key the license Worker sends when it forwards a bank SMS to /dibi/sms
   TG_OWNER_ID: string;
   TG_GROUP_ID?: string; // owner's private forum group
 }
@@ -145,7 +146,129 @@ export class Hub extends DurableObject<Env> {
     await this.ctx.storage.put(key, all);
     return had;
   }
+
+  // ── دیبی shop (2026-11-27): paid subscriptions = time + an hours cap, free trial minutes, card-transfer orders.
+  // All balance changes run inside this one Durable Object, so two voices or two SMS can't race.
+  async dibiShop(): Promise<DibiShop> {
+    return { ...DIBI_SHOP_DEFAULT, ...((await this.ctx.storage.get<Partial<DibiShop>>("dibiShop")) ?? {}) };
+  }
+
+  async dibiShopSet(patch: Partial<DibiShop>): Promise<DibiShop> {
+    const s = { ...(await this.dibiShop()), ...patch };
+    await this.ctx.storage.put("dibiShop", s);
+    return s;
+  }
+
+  async dibiAccounts(): Promise<Record<string, DibiAcc>> {
+    return (await this.ctx.storage.get<Record<string, DibiAcc>>("dibiAcc")) ?? {};
+  }
+
+  async dibiAccount(id: number): Promise<DibiAcc> {
+    const s = await this.dibiShop();
+    return (await this.dibiAccounts())[id] ?? { name: String(id), until: 0, secLeft: 0, trialLeft: s.trialMin * 60, paid: 0 };
+  }
+
+  private async dibiSave(id: number, a: DibiAcc) {
+    const all = await this.dibiAccounts();
+    all[id] = a;
+    await this.ctx.storage.put("dibiAcc", all);
+  }
+
+  // Take `sec` seconds of audio from the subscription first, then from the trial. A short voice (≤ 2 min) may go
+  // past what is left (the balance stops at 0); a longer file must fit.
+  async dibiUse(id: number, who: DibiUser, sec: number): Promise<{ ok: boolean; from?: "sub" | "trial"; acc: DibiAcc }> {
+    const a = { ...(await this.dibiAccount(id)), name: who.name, ...(who.username && { username: who.username }) };
+    const fits = (left: number) => left > 0 && (left >= sec || sec <= 120);
+    let from: "sub" | "trial" | undefined;
+    if (a.until > Date.now() && fits(a.secLeft)) { a.secLeft = Math.max(0, a.secLeft - sec); from = "sub"; }
+    else if (fits(a.trialLeft)) { a.trialLeft = Math.max(0, a.trialLeft - sec); from = "trial"; }
+    if (from) await this.dibiSave(id, a);
+    return { ok: !!from, from, acc: a };
+  }
+
+  async dibiRefund(id: number, sec: number, from: "sub" | "trial") {
+    const a = await this.dibiAccount(id);
+    if (from === "sub") a.secLeft += sec; else a.trialLeft += sec;
+    await this.dibiSave(id, a);
+  }
+
+  // Add days + hours. A renewal before the end extends from the end and keeps the hours left; after the end it
+  // starts fresh (unused hours of an ended subscription are gone).
+  async dibiCredit(id: number, who: DibiUser, days: number, hours: number, toman: number): Promise<DibiAcc> {
+    const a = await this.dibiAccount(id);
+    const now = Date.now();
+    const active = a.until > now;
+    a.name = who.name || a.name;
+    if (who.username) a.username = who.username;
+    a.until = (active ? a.until : now) + days * 86400_000;
+    a.secLeft = (active ? a.secLeft : 0) + hours * 3600;
+    a.paid += toman;
+    await this.dibiSave(id, a);
+    return a;
+  }
+
+  async dibiOrders(): Promise<DibiOrder[]> {
+    return (await this.ctx.storage.get<DibiOrder[]>("dibiOrders")) ?? [];
+  }
+
+  // New order with a unique amount (price + 1..999 toman not used by another open order), so the bank SMS, which
+  // only shows the amount, tells who paid. The buyer's older open orders are cancelled.
+  async dibiNewOrder(uid: number, who: DibiUser, plan: DibiPlan): Promise<DibiOrder | null> {
+    const now = Date.now();
+    const list = (await this.dibiOrders()).filter((o) => o.status !== "pending" || now - o.at < 7 * 86400_000);
+    for (const o of list) if (o.status === "pending" && (o.uid === uid || now - o.at > DIBI_ORDER_TTL)) o.status = "cancelled";
+    const taken = new Set(list.filter((o) => o.status === "pending").map((o) => o.rial));
+    let rial = 0;
+    for (let i = 0; i < 50 && (!rial || taken.has(rial)); i++) rial = (plan.toman + 1 + Math.floor(Math.random() * 999)) * 10;
+    if (taken.has(rial)) return null;
+    const o: DibiOrder = { id: (list.reduce((m, x) => Math.max(m, x.id), 0) || 1000) + 1, uid, name: who.name,
+      ...(who.username && { username: who.username }), days: plan.days, hours: plan.hours, toman: plan.toman,
+      label: plan.label, rial, at: now, status: "pending" };
+    list.push(o);
+    await this.ctx.storage.put("dibiOrders", list.slice(-500));
+    return o;
+  }
+
+  // Mark one open order paid (by id, or by an amount from the bank SMS) and credit it. null = nothing matched.
+  async dibiPay(match: { id?: number; amounts?: number[] }): Promise<{ order: DibiOrder; acc: DibiAcc } | null> {
+    const list = await this.dibiOrders();
+    const now = Date.now();
+    const cand = new Set((match.amounts ?? []).flatMap((a) => [a, a * 10])); // SMS shows rials; tomans just in case
+    const o = list.find((x) => x.status === "pending" && (match.id ? x.id === match.id : now - x.at < DIBI_ORDER_TTL && cand.has(x.rial)));
+    if (!o) return null;
+    o.status = "paid";
+    o.paidAt = now;
+    await this.ctx.storage.put("dibiOrders", list);
+    const acc = await this.dibiCredit(o.uid, { name: o.name, username: o.username, at: now }, o.days, o.hours, o.toman);
+    return { order: o, acc };
+  }
+
+  async dibiOrderSet(id: number, patch: Partial<DibiOrder>): Promise<DibiOrder | null> {
+    const list = await this.dibiOrders();
+    const o = list.find((x) => x.id === id);
+    if (!o) return null;
+    Object.assign(o, patch);
+    await this.ctx.storage.put("dibiOrders", list);
+    return o;
+  }
 }
+
+type DibiPlan = { days: number; toman: number; hours: number; label: string };
+type DibiShop = { plans: DibiPlan[]; card: string; trialMin: number };
+type DibiAcc = { name: string; username?: string; until: number; secLeft: number; trialLeft: number; paid: number };
+type DibiOrder = {
+  id: number; uid: number; name: string; username?: string; days: number; hours: number; toman: number; label: string;
+  rial: number; at: number; status: "pending" | "paid" | "cancelled" | "rejected"; paidAt?: number; receipt?: boolean;
+};
+const DIBI_ORDER_TTL = 24 * 3600_000;
+const DIBI_SHOP_DEFAULT: DibiShop = {
+  plans: [
+    { days: 30, toman: 49000, hours: 10, label: "۱ ماهه" },
+    { days: 90, toman: 129000, hours: 30, label: "۳ ماهه" },
+  ],
+  card: "", // set with /setcard or POST /dibi/shop
+  trialMin: 30,
+};
 
 type DibiUser = { name: string; username?: string; at: number; denied?: boolean };
 
@@ -292,6 +415,22 @@ export default {
     // دیبی runs here, not on the laptop (2026-11-17, owner: the bot must work without his laptop).
     if (url.pathname === "/dibi/webhook" && req.method === "POST") return dibiWebhook(req, env, ctx);
     if (url.pathname === "/dibi/sx" && req.method === "POST") return dibiSoniox(req, env, ctx);
+    // Shop (2026-11-27). Bank SMS: the aut-courses-license Worker gets every SMS from the owner's phone (MacroDroid)
+    // and forwards deposits that match none of its orders here (X-SMS-Key = DIBI_SMS_KEY, body = SMS text).
+    if (url.pathname === "/dibi/sms" && req.method === "POST") {
+      if (!env.DIBI_SMS_KEY || req.headers.get("X-SMS-Key") !== env.DIBI_SMS_KEY) return new Response("forbidden", { status: 403 });
+      return Response.json(await dibiOnSms(env, await req.text()));
+    }
+    // Shop settings: POST /dibi/shop {"card"?,"plans"?,"trialMin"?} (auth: Bearer LAPTOP_SECRET). GET-like: send {}.
+    if (url.pathname === "/dibi/shop" && req.method === "POST") {
+      if (req.headers.get("Authorization") !== `Bearer ${env.LAPTOP_SECRET}`) return new Response("forbidden", { status: 403 });
+      const b = (await req.json().catch(() => ({}))) as Partial<DibiShop>;
+      const patch: Partial<DibiShop> = {};
+      if (typeof b.card === "string") patch.card = b.card;
+      if (Array.isArray(b.plans)) patch.plans = b.plans;
+      if (typeof b.trialMin === "number") patch.trialMin = b.trialMin;
+      return Response.json(await hub(env).dibiShopSet(patch));
+    }
     // Access-panel setup (2026-11-24): POST /dibi/setup (auth: Bearer LAPTOP_SECRET), run once after deploy.
     if (url.pathname === "/dibi/setup" && req.method === "POST") {
       if (req.headers.get("Authorization") !== `Bearer ${env.LAPTOP_SECRET}`) return new Response("forbidden", { status: 403 });
@@ -463,7 +602,9 @@ async function dibiWebhook(req: Request, env: Env, _ctx: ExecutionContext): Prom
   const h = hub(env);
   const ownerId = Number(env.TG_OWNER_ID);
   if (u.callback_query) {
-    if (await h.claimKey("u" + u.update_id)) await dibiCallback(env, u.callback_query, ownerId);
+    if (await h.claimKey("u" + u.update_id)) {
+      if (!(await dibiShopCallback(env, u.callback_query))) await dibiCallback(env, u.callback_query, ownerId);
+    }
     return new Response("ok");
   }
   const m = u.message;
@@ -481,8 +622,10 @@ async function dibiWebhook(req: Request, env: Env, _ctx: ExecutionContext): Prom
   // Owner's admin panel (private chat only). Forwarded voices still get transcribed below.
   if (priv && m.from?.id === ownerId && !audioOf(m) && (await dibiAdmin(env, m, text))) return new Response("ok");
 
+  // Buyers (everyone without free access): /start, /buy, /me and receipt photos go to the shop.
+  if (priv && !allowed && (await dibiShopMessage(env, m, text))) return new Response("ok");
+
   if (priv && /^\/(start|help)\b/.test(text)) {
-    if (!allowed) { await dibiAskAccess(env, m, ownerId); return new Response("ok"); }
     await dibiReply(env, m.chat.id, m.message_id, 0,
       "سلام! من دیبی‌ام 🎙️ ویس، فایل صوتی یا ویدیو‌مسیج بفرست، متنش رو برات می‌نویسم.\nتو گروه هم اگه منو اضافه کنی، ویس‌ها رو خودم می‌نویسم؛ یا روی یه ویس ریپلای کن و منو منشن کن."
       + (m.from?.id === ownerId ? "\n\n👑 پنل مدیریت آدم‌ها: /panel" : ""));
@@ -496,12 +639,22 @@ async function dibiWebhook(req: Request, env: Env, _ctx: ExecutionContext): Prom
     if (me.ok && new RegExp(`@${me.result.username}\\b`, "i").test(text)) target = m.reply_to_message;
   }
   if (!target) return new Response("ok");
+  const a = audioOf(target);
+
+  // Paid use: charge the sender's subscription, then the trial. Free users (env lists, /add, allowed chats) skip it.
+  let charged: { sec: number; from: "sub" | "trial" } | null = null;
   if (!allowed) {
-    if (priv) await dibiAskAccess(env, m, ownerId);
-    return new Response("ok");
+    if (!m.from) return new Response("ok");
+    const sec = Math.max(1, a.duration || Math.ceil((a.file_size || 0) / 16000) || 60);
+    const use = await h.dibiUse(m.from.id, dibiUserOf(m.from), sec);
+    if (!use.ok) {
+      if (priv) await dibiNoBalance(env, m, use.acc, sec);
+      else if (target !== m) await dibiReply(env, m.chat.id, m.message_id, thread, "اعتبار دیبی‌ات تموم شده؛ تو پی‌وی ربات /buy رو بزن 🙂");
+      return new Response("ok");
+    }
+    charged = { sec, from: use.from! };
   }
 
-  const a = audioOf(target);
   const ownerPost = ids(env.DIBI_OWNER_POST_CHATS || env.TG_GROUP_ID).has(m.chat.id) && target.from?.id === ownerId;
   if ((a.file_size || 0) > 20 * 1024 * 1024) {
     await dibiReply(env, m.chat.id, target.message_id, thread,
@@ -543,6 +696,7 @@ async function dibiWebhook(req: Request, env: Env, _ctx: ExecutionContext): Prom
     const err = String((e as Error).message || e).slice(0, 300);
     console.error("dibi start", err);
     if (fid) await fetch(`https://api.soniox.com/v1/files/${fid}`, { method: "DELETE", headers: H }).catch(() => {});
+    if (charged) await h.dibiRefund(m.from.id, charged.sec, charged.from);
     await dibiDeliver(env, { chat: m.chat.id, msg: target.message_id, thread, ownerPost, fail: err });
   }
   return new Response("ok");
@@ -559,7 +713,7 @@ const dibiUserOf = (f: any): DibiUser => ({
   name: [f.first_name, f.last_name].filter(Boolean).join(" ") || String(f.id),
   ...(f.username && { username: f.username }), at: Date.now(),
 });
-const dibiLabel = (id: number | string, u?: DibiUser) =>
+const dibiLabel = (id: number | string, u?: { name?: string; username?: string }) =>
   `${u?.name || "بی‌نام"}${u?.username ? " @" + u.username : ""} — ${id}`;
 
 async function dibiFind(env: Env, arg: string): Promise<{ id: number; u?: DibiUser } | null> {
@@ -634,6 +788,7 @@ async function dibiAdmin(env: Env, m: any, text: string): Promise<boolean> {
     else await say("این کانتکت تلگرام نداره یا آیدیش معلوم نیست.");
     return true;
   }
+  if (await dibiShopAdmin(env, m, text)) return true;
   const cmd = text.match(/^\/(add|remove|del)(?:@\w+)?\s*(\S*)/);
   const bare = !cmd && /^(@\w{4,32}|\d{4,15})$/.test(text) ? text : "";
   if (!cmd && !bare) return false;
@@ -670,22 +825,225 @@ async function dibiRevoke(env: Env, id: number, tell: boolean) {
   return { had, fixed };
 }
 
-// A stranger wants to use Dibi: record the request once and send the owner a card.
-async function dibiAskAccess(env: Env, m: any, ownerId: number) {
+// ── دیبی shop (2026-11-27) ───────────────────────────────────────────────────────────────────────────────
+// Same flow as the AUT courses sales bot (aut-courses-license): pick a plan → order with a unique amount →
+// card transfer → the bank SMS reaches /dibi/sms (via the license Worker) → paid, hours added, buyer told.
+// If the SMS doesn't match (amount rounded), the buyer sends a receipt photo and the owner approves it with a button.
+// Every new account gets trialMin free minutes once. Users with free access (/add, env lists) never pay.
+const fa = (n: number) => Math.round(n).toLocaleString("fa-IR");
+const toman = (n: number) => `${fa(n)} تومان`;
+const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+const faDate = (ms: number) => new Date(ms).toLocaleDateString("fa-IR", { timeZone: "Asia/Tehran", month: "long", day: "numeric" });
+const mins = (sec: number) => fa(Math.floor(sec / 60));
+const btn = (text: string, data: string) => ({ text, callback_data: data });
+const copy = (text: string, value: string | number) => ({ text, copy_text: { text: String(value) } });
+
+function dibiStatus(acc: DibiAcc): string {
+  const lines: string[] = [];
+  if (acc.until > Date.now()) lines.push(`✅ اشتراک فعال تا ${faDate(acc.until)} · ${mins(acc.secLeft)} دقیقه مونده`);
+  else if (acc.until) lines.push("⌛️ اشتراکت تموم شده.");
+  if (acc.trialLeft > 0) lines.push(`🎁 ${mins(acc.trialLeft)} دقیقه‌ی رایگان داری.`);
+  if (!lines.length) lines.push("دقیقه‌ی رایگانت تموم شده.");
+  return lines.join("\n");
+}
+
+async function dibiShopSay(env: Env, chat: number, text: string, kb: unknown[][], edit?: any) {
+  const body = { chat_id: chat, text, parse_mode: "HTML", reply_markup: { inline_keyboard: kb } };
+  if (edit) {
+    const r = await dtg(env, "editMessageText", { ...body, message_id: edit.message_id });
+    if (r.ok || /not modified/.test(r.description || "")) return;
+  }
+  await dtg(env, "sendMessage", body);
+}
+
+async function dibiHome(env: Env, from: any, edit?: any) {
   const h = hub(env);
-  const p = (await h.dibiGet("dibiPending"))[m.from.id];
-  if (p?.denied) { await dibiReply(env, m.chat.id, m.message_id, 0, "این ربات شخصیه و فقط برای آدم‌های تأییدشده کار می‌کنه."); return; }
-  if (p) { await dibiReply(env, m.chat.id, m.message_id, 0, "⏳ درخواستت قبلاً برای صاحب ربات فرستاده شده؛ بعد از تأیید خبرت می‌کنم."); return; }
-  const u = dibiUserOf(m.from);
-  await h.dibiPut("dibiPending", m.from.id, u);
-  await dibiReply(env, m.chat.id, m.message_id, 0, "سلام! این ربات شخصیه 🙂 درخواست دسترسی‌ات برای صاحبش فرستاده شد؛ بعد از تأیید خبرت می‌کنم.");
-  await dtg(env, "sendMessage", {
-    chat_id: ownerId, text: `🔔 درخواست دسترسی به دیبی\n👤 ${dibiLabel(m.from.id, u)}`,
-    reply_markup: { inline_keyboard: [[
-      { text: "✅ دادن دسترسی", callback_data: `g:${m.from.id}` },
-      { text: "🚫 رد", callback_data: `x:${m.from.id}` },
-    ]] },
-  });
+  const [acc, shop] = await Promise.all([h.dibiAccount(from.id), h.dibiShop()]);
+  const fresh = !acc.until && acc.trialLeft === shop.trialMin * 60;
+  await dibiShopSay(env, from.id,
+    `سلام${from.first_name ? " " + esc(from.first_name) : ""}! من <b>دیبی</b>‌ام 🎙️\n` +
+    "ویس، فایل صوتی یا ویدیومسیج بفرست، متنش رو (فارسی یا انگلیسی) برات می‌نویسم. ویس‌های طولانی رو با جدا کردن گوینده‌ها می‌نویسم.\n\n" +
+    (fresh ? `🎁 <b>${fa(shop.trialMin)} دقیقه‌ی اول رایگانه.</b> همین الان یه ویس بفرست و امتحانش کن.\n\n` : dibiStatus(acc) + "\n\n") +
+    "تو گروه هم اضافه‌م کنی، ویس‌های تو رو می‌نویسم.",
+    [[btn("💳 خرید اشتراک", "s:buy")], [btn("📊 وضعیت من", "s:me")]], edit);
+}
+
+async function dibiPrices(env: Env, from: any, edit?: any) {
+  const shop = await hub(env).dibiShop();
+  if (!shop.plans.length || !shop.card) {
+    await dibiShopSay(env, from.id, "⏳ فروش هنوز باز نشده؛ کمی بعد دوباره سر بزن.", [[btn("🔙 برگشت", "s:home")]], edit);
+    return;
+  }
+  const perMonth = (p: DibiPlan) => p.toman / p.days;
+  const best = Math.min(...shop.plans.map(perMonth));
+  await dibiShopSay(env, from.id,
+    "💳 <b>اشتراک دیبی</b>\n\n" + shop.plans.map((p) =>
+      `▫️ ${esc(p.label)}: <b>${toman(p.toman)}</b> · تا ${fa(p.hours)} ساعت صوت` +
+      (shop.plans.length > 1 && perMonth(p) === best ? " ⭐️ به‌صرفه‌تر" : "")).join("\n") +
+    "\n\nپرداخت کارت‌به‌کارته و چند دقیقه بعد از واریز، خودکار فعال می‌شه.",
+    [...shop.plans.map((p) => [btn(`🛒 ${p.label} · ${toman(p.toman)}`, `s:b:${p.days}`)]), [btn("🔙 برگشت", "s:home")]], edit);
+}
+
+async function dibiOrderPage(env: Env, from: any, days: number, edit?: any) {
+  const h = hub(env);
+  const shop = await h.dibiShop();
+  const plan = shop.plans.find((p) => p.days === days);
+  if (!plan || !shop.card) return dibiPrices(env, from, edit);
+  const o = await h.dibiNewOrder(from.id, dibiUserOf(from), plan);
+  if (!o) { await dibiShopSay(env, from.id, "⏳ الان سرمون شلوغه؛ چند دقیقه بعد دوباره امتحان کن.", [[btn("🔙 برگشت", "s:buy")]], edit); return; }
+  const digits = /\d[\d -]{14,22}\d/.exec(shop.card)?.[0].replace(/\D/g, "") ?? "";
+  const rest = shop.card.replace(/\d[\d -]{14,22}\d/, "").replace(/^[\s:،,-]+|[\s:،,-]+$/g, "").trim();
+  await dibiShopSay(env, from.id,
+    `🧾 <b>سفارش اشتراک ${esc(plan.label)}</b> (${fa(plan.hours)} ساعت)\n\n` +
+    "<b>۱. این مبلغ رو دقیقاً کارت‌به‌کارت کن</b>\n" +
+    `💰 <code>${o.rial}</code> ریال\n     یعنی ${toman(o.rial / 10)}\n\n` +
+    "<b>۲. به این کارت</b>\n" + `💳 <code>${digits}</code>\n` + (rest ? `👤 ${esc(rest)}\n` : "") + "\n" +
+    "<b>۳. تمام!</b> چند دقیقه بعد از واریز، اشتراکت خودکار فعال می‌شه و خبرت می‌کنم ✨\n\n" +
+    "⚠️ مبلغ رو <b>رُند نکن</b>؛ از روی همین چند رقم آخر می‌شناسمت.\n⏳ این مبلغ تا ۲۴ ساعت معتبره.",
+    [[copy("📋 کپی شماره کارت", digits), copy("📋 کپی مبلغ (ریال)", o.rial)],
+      [copy("📋 کپی مبلغ (تومان)", o.rial / 10)],
+      [btn("🧾 واریز کردم ولی خبری نشد", "s:late")], [btn("🔙 برگشت", "s:buy")]], edit);
+}
+
+async function dibiNoBalance(env: Env, m: any, acc: DibiAcc, sec: number) {
+  const left = acc.until > Date.now() ? acc.secLeft : acc.trialLeft;
+  const text = left > 0
+    ? `این فایل حدود ${mins(sec)} دقیقه‌ست ولی ${mins(left)} دقیقه اعتبار داری. اشتراک بگیر یا فایل کوتاه‌تر بفرست.`
+    : acc.until ? "⌛️ اعتبار دیبی‌ات تموم شده. برای ادامه اشتراک بگیر 👇" : "🎁 دقیقه‌های رایگانت تموم شد. اگه خوشت اومد، اشتراک بگیر 👇";
+  await dtg(env, "sendMessage", { chat_id: m.chat.id, text, reply_parameters: { message_id: m.message_id, allow_sending_without_reply: true },
+    reply_markup: { inline_keyboard: [[btn("💳 خرید اشتراک", "s:buy")]] } });
+}
+
+// A buyer's private message (not a voice). Returns true when handled.
+async function dibiShopMessage(env: Env, m: any, text: string): Promise<boolean> {
+  if (audioOf(m) || !m.from) return false;
+  if (/^\/(buy|plans)\b/.test(text)) { await dibiPrices(env, m.from); return true; }
+  if (/^\/(me|status)\b/.test(text)) {
+    await dibiShopSay(env, m.from.id, dibiStatus(await hub(env).dibiAccount(m.from.id)), [[btn("💳 خرید / تمدید", "s:buy")]]);
+    return true;
+  }
+  if (m.photo || m.document) {
+    const o = (await hub(env).dibiOrders()).filter((x) => x.uid === m.from.id && x.status === "pending").pop();
+    if (o) { await dibiReceipt(env, m, o); return true; }
+  }
+  await dibiHome(env, m.from);
+  return true;
+}
+
+// Receipt photo for an open order → owner gets it with approve / reject buttons.
+async function dibiReceipt(env: Env, m: any, o: DibiOrder) {
+  const owner = Number(env.TG_OWNER_ID);
+  await hub(env).dibiOrderSet(o.id, { receipt: true });
+  await dtg(env, "forwardMessage", { chat_id: owner, from_chat_id: m.chat.id, message_id: m.message_id });
+  await dtg(env, "sendMessage", { chat_id: owner,
+    text: `🧾 رسید دیبی · سفارش #${o.id}\n👤 ${dibiLabel(o.uid, o)}\n💰 ${toman(o.rial / 10)} (${o.rial} ریال) · ${o.label}`,
+    reply_markup: { inline_keyboard: [[btn("✅ تأیید", `s:ok:${o.id}`), btn("❌ رد", `s:no:${o.id}`)]] } });
+  await dibiReply(env, m.chat.id, m.message_id, 0, "🧾 رسیدت رسید؛ بعد از بررسی خبرت می‌کنم (معمولاً چند ساعت).");
+}
+
+async function dibiPaid(env: Env, order: DibiOrder, acc: DibiAcc, how: string) {
+  await dtg(env, "sendMessage", { chat_id: order.uid, parse_mode: "HTML",
+    text: `🎉 <b>پرداختت تأیید شد. ممنون!</b>\n\n${dibiStatus(acc)}\n\nویس بفرست 🎙️` });
+  await dtg(env, "sendMessage", { chat_id: Number(env.TG_OWNER_ID),
+    text: `💰 فروش دیبی (${how}) · سفارش #${order.id}\n👤 ${dibiLabel(order.uid, order)}\n${order.label} · ${toman(order.rial / 10)}\nاعتبار تا ${faDate(acc.until)}` });
+}
+
+// Bank SMS forwarded by the license Worker. Only deposits; matching by the unique amount.
+async function dibiOnSms(env: Env, sms: string) {
+  const text = String(sms || "").replace(/[۰-۹]/g, (d) => String("۰۱۲۳۴۵۶۷۸۹".indexOf(d)))
+    .replace(/(\d)[,٬،](?=\d{3}\b)/g, "$1");
+  if (/برداشت|خرید|withdraw/i.test(text) && !/واریز|deposit/i.test(text)) return { ok: true, matched: false, reason: "no_deposit" };
+  const amounts: number[] = [];
+  for (const x of text.matchAll(/(^|[^\d-])(\+?)(\d{5,12})(?!\d)/g)) {
+    const before = text.slice(Math.max(0, (x.index ?? 0) + x[1].length - 12), (x.index ?? 0) + x[1].length);
+    if (!/مانده|موجودی|balance/i.test(before)) amounts.push(Number(x[3]));
+  }
+  if (!amounts.length) return { ok: true, matched: false, reason: "no_deposit" };
+  const r = await hub(env).dibiPay({ amounts });
+  if (!r) return { ok: true, matched: false, reason: "no_order" };
+  await dibiPaid(env, r.order, r.acc, "پیامک بانک");
+  return { ok: true, matched: true, order: r.order.id };
+}
+
+// Shop buttons. Returns false for the access-panel buttons (handled by dibiCallback).
+async function dibiShopCallback(env: Env, q: any): Promise<boolean> {
+  const d = String(q.data || "");
+  if (!d.startsWith("s:")) return false;
+  const [, act, arg] = d.split(":");
+  const answer = (t = "") => dtg(env, "answerCallbackQuery", { callback_query_id: q.id, text: t });
+  const msg = q.message;
+  if (act === "ok" || act === "no") {
+    if (q.from?.id !== Number(env.TG_OWNER_ID)) { await answer("فقط صاحب ربات می‌تونه."); return true; }
+    const id = Number(arg);
+    if (act === "ok") {
+      const r = await hub(env).dibiPay({ id });
+      await answer(r ? "تأیید شد ✅" : "این سفارش باز نیست");
+      if (r) await dibiPaid(env, r.order, r.acc, "رسید");
+    } else {
+      const o = await hub(env).dibiOrderSet(id, { status: "rejected" });
+      await answer("رد شد");
+      if (o) await dtg(env, "sendMessage", { chat_id: o.uid, text: "❌ رسیدت تأیید نشد. اگه فکر می‌کنی اشتباه شده، دوباره رسید واضح‌تر بفرست یا دوباره سفارش بده: /buy" });
+    }
+    if (msg) await dtg(env, "editMessageReplyMarkup", { chat_id: msg.chat.id, message_id: msg.message_id, reply_markup: { inline_keyboard: [] } });
+    return true;
+  }
+  await answer();
+  if (act === "home") await dibiHome(env, q.from, msg);
+  else if (act === "buy") await dibiPrices(env, q.from, msg);
+  else if (act === "b") await dibiOrderPage(env, q.from, Number(arg), msg);
+  else if (act === "me") await dibiShopSay(env, q.from.id, dibiStatus(await hub(env).dibiAccount(q.from.id)),
+    [[btn("💳 خرید / تمدید", "s:buy")], [btn("🔙 برگشت", "s:home")]], msg);
+  else if (act === "late") await dibiShopSay(env, q.from.id,
+    "معمولاً چند دقیقه طول می‌کشه. اگه تا نیم ساعت خبری نشد (مثلاً مبلغ رو رُند زدی)، <b>عکس رسید</b> رو همین‌جا بفرست تا دستی تأیید بشه.",
+    [[btn("🔙 برگشت", "s:buy")]]);
+  return true;
+}
+
+// Owner commands for the shop (private chat). Returns true when handled.
+async function dibiShopAdmin(env: Env, m: any, text: string): Promise<boolean> {
+  const h = hub(env);
+  const say = (t: string) => dtg(env, "sendMessage", { chat_id: m.chat.id, text: t });
+  const c = text.match(/^\/(sales|setplans|setcard|settrial|gift)(?:@\w+)?\s*([\s\S]*)$/);
+  if (!c) return false;
+  const [, cmd, rest] = c;
+  if (cmd === "sales") {
+    const [accs, orders, shop] = await Promise.all([h.dibiAccounts(), h.dibiOrders(), h.dibiShop()]);
+    const now = Date.now();
+    const active = Object.entries(accs).filter(([, a]) => a.until > now);
+    const paid = orders.filter((o) => o.status === "paid");
+    const month = paid.filter((o) => now - (o.paidAt || 0) < 30 * 86400_000);
+    const open = orders.filter((o) => o.status === "pending" && now - o.at < DIBI_ORDER_TTL);
+    await say([
+      "💰 فروش دیبی", "",
+      `مشترک فعال: ${fa(active.length)} · امتحان‌کننده: ${fa(Object.keys(accs).length)}`,
+      `فروش ۳۰ روز اخیر: ${fa(month.length)} سفارش · ${toman(month.reduce((s, o) => s + o.toman, 0))}`,
+      `کل فروش: ${fa(paid.length)} سفارش · ${toman(paid.reduce((s, o) => s + o.toman, 0))}`,
+      ...(open.length ? ["", "⏳ سفارش باز:", ...open.map((o) => `#${o.id} ${o.name} · ${o.rial} ریال${o.receipt ? " · رسید فرستاده" : ""}`)] : []),
+      ...(active.length ? ["", "✅ مشترک‌ها:", ...active.map(([id, a]) => `• ${dibiLabel(id, a)} · تا ${faDate(a.until)} · ${mins(a.secLeft)} دقیقه`)] : []),
+      "", `پلن‌ها: ${shop.plans.map((p) => `${p.days}=${p.toman}:${p.hours}:${p.label}`).join("  ")}`,
+      `رایگان: ${fa(shop.trialMin)} دقیقه · کارت: ${shop.card ? "✅" : "❌ تنظیم نشده"}`,
+      "", "/setplans 30=49000:10:۱ ماهه 90=129000:30:۳ ماهه", "/setcard شماره کارت و نام", "/settrial 30", "/gift آیدی روز ساعت",
+    ].join("\n"));
+  } else if (cmd === "setplans") {
+    const plans = rest.trim().split(/\s+(?=\d+=)/).map((x) => x.match(/^(\d+)=(\d+):(\d+):(.+)$/))
+      .filter((x): x is RegExpMatchArray => !!x).map((x) => ({ days: +x[1], toman: +x[2], hours: +x[3], label: x[4].trim() }));
+    if (!plans.length) await say("فرمت: /setplans 30=49000:10:۱ ماهه 90=129000:30:۳ ماهه\n(روز=تومان:ساعت:اسم)");
+    else { await h.dibiShopSet({ plans }); await say("✅ پلن‌ها:\n" + plans.map((p) => `${p.label}: ${toman(p.toman)} · ${p.days} روز · ${p.hours} ساعت`).join("\n")); }
+  } else if (cmd === "setcard") {
+    if (!/\d{16}/.test(rest.replace(/\D/g, ""))) await say("فرمت: /setcard 6219... به نام ... (بانک ...)");
+    else { await h.dibiShopSet({ card: rest.trim() }); await say("✅ کارت ثبت شد."); }
+  } else if (cmd === "settrial") {
+    await h.dibiShopSet({ trialMin: Math.max(0, Number(rest) || 0) });
+    await say(`✅ دقیقه‌ی رایگان برای آدم‌های تازه: ${fa(Number(rest) || 0)}`);
+  } else if (cmd === "gift") {
+    const [who, days, hours] = rest.trim().split(/\s+/);
+    const f = who ? await dibiFind(env, who) : null;
+    if (!f || !Number(days)) { await say("فرمت: /gift آیدی‌یا‌@یوزرنیم روز ساعت — مثلاً /gift 123456 30 10"); return true; }
+    const acc = await h.dibiCredit(f.id, f.u || { name: String(f.id), at: 0 }, Number(days), Number(hours) || 0, 0);
+    await say(`🎁 داده شد: ${dibiLabel(f.id, f.u)}\n${dibiStatus(acc)}`);
+    await dtg(env, "sendMessage", { chat_id: f.id, text: `🎁 اشتراک هدیه گرفتی!\n${dibiStatus(acc)}` });
+  }
+  return true;
 }
 
 async function dibiCallback(env: Env, q: any, ownerId: number) {
@@ -728,11 +1086,17 @@ async function dibiSetup(req: Request, env: Env) {
     url: new URL("/dibi/webhook", req.url).toString(), secret_token: await dibiSecret(env),
     allowed_updates: ["message", "callback_query"],
   });
-  const cmds = await dtg(env, "setMyCommands", { commands: [{ command: "start", description: "شروع" }] });
+  const cmds = await dtg(env, "setMyCommands", { commands: [
+    { command: "start", description: "شروع" },
+    { command: "buy", description: "خرید اشتراک" },
+    { command: "me", description: "اعتبار من" },
+  ] });
   const own = await dtg(env, "setMyCommands", {
     scope: { type: "chat", chat_id: owner },
     commands: [
       { command: "panel", description: "مدیریت آدم‌ها" },
+      { command: "sales", description: "فروش و مشترک‌ها" },
+      { command: "gift", description: "هدیه: /gift آیدی روز ساعت" },
       { command: "add", description: "دادن دسترسی: /add آیدی یا @یوزرنیم" },
       { command: "remove", description: "گرفتن دسترسی: /remove آیدی" },
       { command: "start", description: "شروع" },

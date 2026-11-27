@@ -107,3 +107,15 @@
 {"id":"5549","kind":"msg","label":"#20","t0":1795274143155,"steps":[{"s":"go","rel":3014},{"s":"files","rel":3284},{"s":"brain","rel":42639,"note":"glm-5.3"}],"status":"ok","ms":42872}
 {"id":"c72c","kind":"msg","label":"#20","t0":1795275868279,"steps":[{"s":"go","rel":3013},{"s":"files","rel":3164},{"s":"brain","rel":423088,"note":"claude-opus-5-5"}],"status":"ok","ms":423290}
 {"id":"6b51","kind":"msg","label":"#51","t0":1795430215805,"steps":[{"s":"go","rel":3007},{"s":"files","rel":3252},{"s":"brain","rel":89973,"note":"claude-opus-5-5"}],"status":"ok","ms":90297}
+{"id":"186d","kind":"msg","label":"#51","t0":1795595860486,"steps":[{"s":"go","rel":3020},{"s":"files","rel":3185},{"s":"brain","rel":52165,"note":"claude-opus-5-5"}],"status":"err","ms":52332}
+{"id":"961a","kind":"msg","label":"#51","t0":1795597608519,"steps":[{"s":"go","rel":3017},{"s":"files","rel":3203},{"s":"brain","rel":78555,"note":"claude-opus-5-5"}],"status":"ok","ms":78774}
+{"id":"c5e7","kind":"voice","label":"tg:#51","t0":1795600366944,"steps":[{"s":"stt","rel":322,"note":"soniox✗0s"},{"s":"dl1","rel":690,"note":"miss"},{"s":"dl2","rel":5034,"note":"miss"},{"s":"dl3","rel":9444,"note":"miss"}],"status":"stt-failed","ms":9444}
+{"id":"03fd","kind":"msg","label":"#51","t0":1795605439000,"steps":[{"s":"go","rel":3021},{"s":"files","rel":6961},{"s":"brain","rel":140716,"note":"claude-opus-5-5"}],"status":"err","ms":141086}
+{"id":"e89d","kind":"msg","label":"#51","t0":1795605538900,"steps":[{"s":"go","rel":41866},{"s":"files","rel":47648},{"s":"brain","rel":249779,"note":"claude-opus-5-5"}],"status":"ok","ms":250254}
+{"id":"ce34","kind":"msg","label":"#51","t0":1795605542243,"steps":[{"s":"go","rel":247481},{"s":"files","rel":247681},{"s":"brain","rel":504483,"note":"claude-opus-5-5"}],"status":"err","ms":504875}
+{"id":"d02d","kind":"msg","label":"#20","t0":1795623722798,"steps":[{"s":"go","rel":3016},{"s":"files","rel":4020},{"s":"brain","rel":50570,"note":"glm-5.3"}],"status":"err","ms":50944}
+{"id":"bcef","kind":"msg","label":"#20","t0":1795623823623,"steps":[{"s":"go","rel":3015},{"s":"files","rel":3452},{"s":"brain","rel":132553,"note":"claude-opus-5-5"}],"status":"ok","ms":133253}
+{"id":"6cde","kind":"msg","label":"#3","t0":1795623734402,"steps":[{"s":"go","rel":3007},{"s":"files","rel":3567},{"s":"brain","rel":352737,"note":"glm-5.3"}],"status":"ok","ms":353611}
+{"id":"2656","kind":"msg","label":"#3","t0":1795624351138,"steps":[{"s":"go","rel":3009},{"s":"files","rel":3321},{"s":"brain","rel":70914,"note":"glm-5.3"}],"status":"ok","ms":71434}
+{"id":"6a04","kind":"msg","label":"#3","t0":1795626843372,"steps":[{"s":"go","rel":3012},{"s":"files","rel":3383},{"s":"brain","rel":94493,"note":"glm-5.3"}],"status":"ok","ms":94990}
+{"id":"acd7","kind":"msg","label":"#3","t0":1795628534925,"steps":[{"s":"go","rel":3015},{"s":"files","rel":3299},{"s":"brain","rel":182425,"note":"glm-5.3"}],"status":"ok","ms":183124}
