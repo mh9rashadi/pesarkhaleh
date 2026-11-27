@@ -442,10 +442,10 @@ function dibiChunks(text: string, n = 4000): string[] {
 }
 
 // Every part replies to the voice, so readers (call_sync.py) can collect the whole transcript.
-async function dibiReply(env: Env, chat: number, replyTo: number, thread: number, text: string) {
+async function dibiReply(env: Env, chat: number, replyTo: number, thread: number, text: string, biz = "") {
   for (const part of dibiChunks(text)) {
     await dtg(env, "sendMessage", {
-      chat_id: chat, ...(thread && { message_thread_id: thread }),
+      chat_id: chat, ...(thread && { message_thread_id: thread }), ...(biz && { business_connection_id: biz }),
       reply_parameters: { message_id: replyTo, allow_sending_without_reply: true }, text: part,
     });
   }
@@ -453,6 +453,20 @@ async function dibiReply(env: Env, chat: number, replyTo: number, thread: number
 
 const audioOf = (m: any) => m?.voice || m?.audio || m?.video_note
   || (m?.document && /^(audio|video)\//.test(m.document.mime_type || "") ? m.document : null);
+
+const DIBI_CALL_HELP =
+  "👥 تو گروه: اضافه‌م کن، بعد روی هر ویسی ریپلای کن و بنویس /dibi (یا @DibinevisBot). فقط همون ویس رو می‌نویسم.\n" +
+  "💬 تو پیوی بقیه (تلگرام پریمیوم): Settings ← Telegram Business ← Chatbots ← دیبی رو اضافه کن. بعد تو هر پیوی روی ویس ریپلای کن و بنویس «دیبی»؛ متنش همون‌جا میاد.";
+
+// "Called": «دیبی», /dibi or the bot's @username. Group privacy mode is ON, so in ordinary groups only /dibi and
+// @username reach the bot; plain «دیبی» works in Business chats and in groups where the bot is admin.
+let dibiUsername = "";
+async function dibiCalled(env: Env, text: string): Promise<boolean> {
+  if (/(^|\s)(دیبی|دیبیه|\/dibi)(\s|$|@)/i.test(text)) return true;
+  if (!/@\w+/.test(text)) return false;
+  if (!dibiUsername) { const me = await dtg(env, "getMe", {}); if (me.ok) dibiUsername = me.result.username; }
+  return !!dibiUsername && new RegExp(`@${dibiUsername}\\b`, "i").test(text);
+}
 
 const failText = (err: string) => /balance|402/i.test(err)
   ? "اعتبار سونیکس تموم شده؛ از console.soniox.com شارژش کن."
@@ -471,6 +485,10 @@ async function dibiWebhook(req: Request, env: Env, _ctx: ExecutionContext): Prom
       if (String(u.callback_query.data || "").startsWith("s:")) await dibiShopCall(env, "/api/update", { update: u });
       else await dibiCallback(env, u.callback_query, ownerId);
     }
+    return new Response("ok");
+  }
+  if (u.business_message) {
+    if (await h.claimKey("u" + u.update_id)) await dibiBusiness(req, env, u.business_message);
     return new Response("ok");
   }
   const m = u.message;
@@ -493,17 +511,17 @@ async function dibiWebhook(req: Request, env: Env, _ctx: ExecutionContext): Prom
 
   if (priv && /^\/(start|help)\b/.test(text)) {
     await dibiReply(env, m.chat.id, m.message_id, 0,
-      "سلام! من دیبی‌ام 🎙️ ویس، فایل صوتی یا ویدیو‌مسیج بفرست، متنش رو برات می‌نویسم.\nتو گروه هم اگه منو اضافه کنی، ویس‌ها رو خودم می‌نویسم؛ یا روی یه ویس ریپلای کن و منو منشن کن."
+      "سلام! من دیبی‌ام 🎙️ ویس، فایل صوتی یا ویدیو‌مسیج بفرست، متنش رو برات می‌نویسم.\n\n" + DIBI_CALL_HELP
       + (m.from?.id === ownerId ? "\n\n👑 پنل مدیریت آدم‌ها: /panel" : ""));
     return new Response("ok");
   }
 
+  // Private chat: every voice. Groups (2026-11-27, owner): only when called, i.e. a reply to a voice with @bot,
+  // «دیبی» or /dibi. Still automatic: the owner's own voices (پسرخاله group; Parda Calls, read by call_sync.py)
+  // and chats in DIBI_ALLOWED_CHATS.
   let target: any = null;
-  if (audioOf(m)) target = m;
-  else if (m.reply_to_message && audioOf(m.reply_to_message) && /@\w*bot\b/i.test(text)) {
-    const me = await dtg(env, "getMe", {});
-    if (me.ok && new RegExp(`@${me.result.username}\\b`, "i").test(text)) target = m.reply_to_message;
-  }
+  if (audioOf(m) && (priv || m.from?.id === ownerId || chats.has(m.chat.id))) target = m;
+  else if (m.reply_to_message && audioOf(m.reply_to_message) && (await dibiCalled(env, text))) target = m.reply_to_message;
   if (!target) return new Response("ok");
   const a = audioOf(target);
 
@@ -521,12 +539,26 @@ async function dibiWebhook(req: Request, env: Env, _ctx: ExecutionContext): Prom
   }
 
   const ownerPost = ids(env.DIBI_OWNER_POST_CHATS || env.TG_GROUP_ID).has(m.chat.id) && target.from?.id === ownerId;
+  await dibiStartJob(req, env, { chat: m.chat.id, target, thread, ownerPost, payer: m.from?.id, charged });
+  return new Response("ok");
+}
+
+// Download the audio, upload it to Soniox and create the job (its webhook → /dibi/sx delivers the text).
+// biz = Telegram Business connection: the reply goes into the user's private chat, in his name.
+async function dibiStartJob(req: Request, env: Env, o: {
+  chat: number; target: any; thread: number; ownerPost: boolean; biz?: string; payer?: number;
+  charged: { sec: number; from: "sub" | "trial" } | null;
+}) {
+  const { chat, target, thread, ownerPost, charged } = o;
+  const biz = o.biz || "";
+  const a = audioOf(target);
   if ((a.file_size || 0) > 20 * 1024 * 1024) {
-    await dibiReply(env, m.chat.id, target.message_id, thread,
-      "این فایل از ۲۰ مگابایت بزرگ‌تره و تلگرام اجازه نمی‌ده ربات دانلودش کنه. فشرده‌ترش کن یا تیکه‌تیکه بفرست.");
-    return new Response("ok");
+    if (charged) await dibiShopCall(env, "/api/refund", { id: o.payer, sec: charged.sec, from: charged.from });
+    await dibiReply(env, chat, target.message_id, thread,
+      "این فایل از ۲۰ مگابایت بزرگ‌تره و تلگرام اجازه نمی‌ده ربات دانلودش کنه. فشرده‌ترش کن یا تیکه‌تیکه بفرست.", biz);
+    return;
   }
-  await dtg(env, "sendChatAction", { chat_id: m.chat.id, ...(thread && { message_thread_id: thread }), action: "typing" });
+  await dtg(env, "sendChatAction", { chat_id: chat, ...(thread && { message_thread_id: thread }), ...(biz && { business_connection_id: biz }), action: "typing" });
 
   // Start the Soniox job now (synchronously: no waitUntil time limit; Telegram retries are de-duped above).
   const H = { Authorization: `Bearer ${env.SONIOX_API_KEY}` };
@@ -544,8 +576,8 @@ async function dibiWebhook(req: Request, env: Env, _ctx: ExecutionContext): Prom
     fid = ((await up.json()) as { id: string }).id;
     const cb = new URL("/dibi/sx", req.url);
     cb.search = new URLSearchParams({
-      c: String(m.chat.id), m: String(target.message_id), t: String(thread || 0),
-      s: (a.duration || 0) > 90 ? "1" : "0", o: ownerPost ? "1" : "0",
+      c: String(chat), m: String(target.message_id), t: String(thread || 0),
+      s: (a.duration || 0) > 90 ? "1" : "0", o: ownerPost ? "1" : "0", ...(biz && { b: biz }),
     }).toString();
     const cfg: Record<string, unknown> = {
       model: DIBI_MODEL, file_id: fid, language_hints: ["fa", "en"], client_reference_id: "dibi",
@@ -556,15 +588,43 @@ async function dibiWebhook(req: Request, env: Env, _ctx: ExecutionContext): Prom
       method: "POST", headers: { ...H, "Content-Type": "application/json" }, body: JSON.stringify(cfg),
     });
     if (!tr.ok) throw new Error("soniox create " + tr.status + ": " + (await tr.text()).slice(0, 200));
-    console.log("dibi started", m.chat.id, target.message_id);
+    console.log("dibi started", chat, target.message_id, biz ? "biz" : "");
   } catch (e) {
     const err = String((e as Error).message || e).slice(0, 300);
     console.error("dibi start", err);
     if (fid) await fetch(`https://api.soniox.com/v1/files/${fid}`, { method: "DELETE", headers: H }).catch(() => {});
-    if (charged) await dibiShopCall(env, "/api/refund", { id: m.from.id, sec: charged.sec, from: charged.from });
-    await dibiDeliver(env, { chat: m.chat.id, msg: target.message_id, thread, ownerPost, fail: err });
+    if (charged) await dibiShopCall(env, "/api/refund", { id: o.payer, sec: charged.sec, from: charged.from });
+    await dibiDeliver(env, { chat, msg: target.message_id, thread, ownerPost, biz, fail: err });
   }
-  return new Response("ok");
+}
+
+// Telegram Business (2026-11-27): a Premium user links Dibi under Settings → Telegram Business → Chatbots. In any
+// of his private chats he replies to a voice with «دیبی» (or @bot, /dibi); the text comes back there, in his name.
+// Only the account owner can call it (not the other person), and the time comes off his own balance.
+async function dibiBusiness(req: Request, env: Env, m: any) {
+  const biz = m.business_connection_id;
+  if (!biz || !m.reply_to_message || !audioOf(m.reply_to_message)) return;
+  if (!(await dibiCalled(env, String(m.text || "").trim()))) return;
+  const conn = await dtg(env, "getBusinessConnection", { business_connection_id: biz });
+  const user = conn.ok ? conn.result.user : null;
+  if (!user || m.from?.id !== user.id) return;
+  if (conn.result.is_enabled === false) return;
+  const target = m.reply_to_message;
+  const a = audioOf(target);
+  const free = ids(env.DIBI_ALLOWED_USERS || env.TG_OWNER_ID).has(user.id) || String(user.id) in (await hub(env).dibiGet("dibiUsers"));
+  let charged: { sec: number; from: "sub" | "trial" } | null = null;
+  if (!free) {
+    const sec = Math.max(1, a.duration || Math.ceil((a.file_size || 0) / 16000) || 60);
+    const who = dibiUserOf(user);
+    // priv/reply false: the shop must not write into the business chat; we tell the user in the bot's own chat.
+    const use = await dibiShopCall(env, "/api/use", { id: user.id, name: who.name, username: who.username, sec, chat: user.id, msg: 0, priv: false, reply: false });
+    if (use && !use.ok) {
+      await dtg(env, "sendMessage", { chat_id: user.id, text: "اعتبار دیبی‌ات برای این ویس کافی نیست 🙂 /buy" });
+      return;
+    }
+    if (use) charged = { sec, from: use.from };
+  }
+  await dibiStartJob(req, env, { chat: m.chat.id, target, thread: 0, ownerPost: false, biz, payer: user.id, charged });
 }
 
 // ── دیبی access panel (2026-11-24) ────────────────────────────────────────────────────────────────────────
@@ -741,13 +801,15 @@ async function dibiSetup(req: Request, env: Env) {
   const owner = Number(env.TG_OWNER_ID);
   const hook = await dtg(env, "setWebhook", {
     url: new URL("/dibi/webhook", req.url).toString(), secret_token: await dibiSecret(env),
-    allowed_updates: ["message", "callback_query"],
+    allowed_updates: ["message", "callback_query", "business_message"],
   });
   const cmds = await dtg(env, "setMyCommands", { commands: [
     { command: "start", description: "شروع" },
     { command: "buy", description: "خرید اشتراک" },
     { command: "me", description: "اعتبار من" },
   ] });
+  const groups = await dtg(env, "setMyCommands", { scope: { type: "all_group_chats" },
+    commands: [{ command: "dibi", description: "روی یه ویس ریپلای کن: متنش رو می‌نویسم" }] });
   const own = await dtg(env, "setMyCommands", {
     scope: { type: "chat", chat_id: owner },
     commands: [
@@ -759,7 +821,7 @@ async function dibiSetup(req: Request, env: Env) {
       { command: "start", description: "شروع" },
     ],
   });
-  return { hook, cmds, own };
+  return { hook, cmds, groups, own };
 }
 
 async function dibiSoniox(req: Request, env: Env, _ctx: ExecutionContext): Promise<Response> {
@@ -772,6 +834,7 @@ async function dibiSoniox(req: Request, env: Env, _ctx: ExecutionContext): Promi
   const chat = Number(url.searchParams.get("c")), msg = Number(url.searchParams.get("m"));
   const thread = Number(url.searchParams.get("t")) || 0;
   const speakers = url.searchParams.get("s") === "1", ownerPost = url.searchParams.get("o") === "1";
+  const biz = url.searchParams.get("b") || "";
   const H = { Authorization: `Bearer ${env.SONIOX_API_KEY}` };
   let fid = "";
   try {
@@ -793,11 +856,11 @@ async function dibiSoniox(req: Request, env: Env, _ctx: ExecutionContext): Promi
       text = text.trim();
     }
     console.log("dibi ok", chat, msg, text.length + "ch");
-    await dibiDeliver(env, { chat, msg, thread, ownerPost, text: text || "(متنی شنیده نشد)" });
+    await dibiDeliver(env, { chat, msg, thread, ownerPost, biz, text: text || "(متنی شنیده نشد)" });
   } catch (e) {
     const err = String((e as Error).message || e).slice(0, 300);
     console.error("dibi sx", err);
-    await dibiDeliver(env, { chat, msg, thread, ownerPost, fail: err });
+    await dibiDeliver(env, { chat, msg, thread, ownerPost, biz, fail: err });
   } finally {
     await fetch(`https://api.soniox.com/v1/transcriptions/${p.id}`, { method: "DELETE", headers: H }).catch(() => {});
     if (fid) await fetch(`https://api.soniox.com/v1/files/${fid}`, { method: "DELETE", headers: H }).catch(() => {});
@@ -807,21 +870,21 @@ async function dibiSoniox(req: Request, env: Env, _ctx: ExecutionContext): Promi
 
 // Owner's voice in the پسرخاله group + laptop alive → the bridge posts it as him (or answers the failure once).
 // Everything else (or laptop off) → Dibi replies as itself.
-async function dibiDeliver(env: Env, d: { chat: number; msg: number; thread: number; ownerPost: boolean; text?: string; fail?: string }) {
+async function dibiDeliver(env: Env, d: { chat: number; msg: number; thread: number; ownerPost: boolean; biz?: string; text?: string; fail?: string }) {
   if (d.ownerPost && (await hub(env).laptopAlive())) {
     await hub(env).pushDibi({ chat_id: d.chat, message_id: d.msg, ...(d.text ? { text: d.text } : { fail: d.fail || "" }) });
     return;
   }
-  await dibiSend(env, d.chat, d.msg, d.thread, d.text ?? failText(d.fail || ""));
+  await dibiSend(env, d.chat, d.msg, d.thread, d.text ?? failText(d.fail || ""), d.biz || "");
 }
 
 // Long transcripts (2026-11-17, owner): text that does not fit in ONE Telegram message (4096 chars) is sent as a
 // .txt file replying to the voice, with a short summary as the caption (GLM via HooshCode). If the summary fails,
 // the caption says so; the file always goes out. If the file upload fails, fall back to chunked messages.
 const TG_MAX = 4096, CAPTION_MAX = 1024;
-async function dibiSend(env: Env, chat: number, replyTo: number, thread: number, text: string) {
-  if (text.length <= TG_MAX) { await dibiReply(env, chat, replyTo, thread, text); return { mode: "text" }; }
-  await dtg(env, "sendChatAction", { chat_id: chat, ...(thread && { message_thread_id: thread }), action: "upload_document" });
+async function dibiSend(env: Env, chat: number, replyTo: number, thread: number, text: string, biz = "") {
+  if (text.length <= TG_MAX) { await dibiReply(env, chat, replyTo, thread, text, biz); return { mode: "text" }; }
+  await dtg(env, "sendChatAction", { chat_id: chat, ...(thread && { message_thread_id: thread }), ...(biz && { business_connection_id: biz }), action: "upload_document" });
   const summary = await dibiSummary(env, text);
   let caption = "📄 متن کامل توی فایل.\n\n" + (summary ? "خلاصه:\n" + summary : "(خلاصه آماده نشد.)");
   let extra = "";
@@ -829,6 +892,7 @@ async function dibiSend(env: Env, chat: number, replyTo: number, thread: number,
   const stamp = new Date(Date.now() + 3.5 * 3600_000).toISOString().slice(0, 16).replace("T", "_").replace(":", "-");
   const fd = new FormData();
   fd.append("chat_id", String(chat));
+  if (biz) fd.append("business_connection_id", biz);
   if (thread) fd.append("message_thread_id", String(thread));
   if (replyTo) fd.append("reply_parameters", JSON.stringify({ message_id: replyTo, allow_sending_without_reply: true }));
   fd.append("caption", caption);
@@ -843,8 +907,8 @@ async function dibiSend(env: Env, chat: number, replyTo: number, thread: number,
       if (!ok && r.status < 500) break;
     } catch (e) { console.error("dibi sendDocument", (e as Error).message); }
   }
-  if (!ok) { await dibiReply(env, chat, replyTo, thread, text); return { mode: "chunks", summary: !!summary }; }
-  if (extra) await dibiReply(env, chat, replyTo, thread, extra);
+  if (!ok) { await dibiReply(env, chat, replyTo, thread, text, biz); return { mode: "chunks", summary: !!summary }; }
+  if (extra) await dibiReply(env, chat, replyTo, thread, extra, biz);
   return { mode: "file", summary: !!summary };
 }
 
