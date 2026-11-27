@@ -578,6 +578,8 @@ async function dibiStartJob(req: Request, env: Env, o: {
     cb.search = new URLSearchParams({
       c: String(chat), m: String(target.message_id), t: String(thread || 0),
       s: (a.duration || 0) > 90 ? "1" : "0", o: ownerPost ? "1" : "0", ...(biz && { b: biz }),
+      // who paid for this voice, so a failed job can be refunded in /dibi/sx
+      ...(charged && o.payer && { p: String(o.payer), f: charged.from, d: String(charged.sec) }),
     }).toString();
     const cfg: Record<string, unknown> = {
       model: DIBI_MODEL, file_id: fid, language_hints: ["fa", "en"], client_reference_id: "dibi",
@@ -594,7 +596,7 @@ async function dibiStartJob(req: Request, env: Env, o: {
     console.error("dibi start", err);
     if (fid) await fetch(`https://api.soniox.com/v1/files/${fid}`, { method: "DELETE", headers: H }).catch(() => {});
     if (charged) await dibiShopCall(env, "/api/refund", { id: o.payer, sec: charged.sec, from: charged.from });
-    await dibiDeliver(env, { chat, msg: target.message_id, thread, ownerPost, biz, fail: err });
+    await dibiDeliver(env, { chat, msg: target.message_id, thread, ownerPost, biz, fail: err, paid: !!charged });
   }
 }
 
@@ -862,7 +864,9 @@ async function dibiSoniox(req: Request, env: Env, _ctx: ExecutionContext): Promi
   } catch (e) {
     const err = String((e as Error).message || e).slice(0, 300);
     console.error("dibi sx", err);
-    await dibiDeliver(env, { chat, msg, thread, ownerPost, biz, fail: err });
+    const payer = Number(url.searchParams.get("p")) || 0;
+    if (payer) await dibiShopCall(env, "/api/refund", { id: payer, sec: Number(url.searchParams.get("d")) || 0, from: url.searchParams.get("f") });
+    await dibiDeliver(env, { chat, msg, thread, ownerPost, biz, fail: err, paid: !!payer });
   } finally {
     await fetch(`https://api.soniox.com/v1/transcriptions/${p.id}`, { method: "DELETE", headers: H }).catch(() => {});
     if (fid) await fetch(`https://api.soniox.com/v1/files/${fid}`, { method: "DELETE", headers: H }).catch(() => {});
@@ -872,12 +876,24 @@ async function dibiSoniox(req: Request, env: Env, _ctx: ExecutionContext): Promi
 
 // Owner's voice in the پسرخاله group + laptop alive → the bridge posts it as him (or answers the failure once).
 // Everything else (or laptop off) → Dibi replies as itself.
-async function dibiDeliver(env: Env, d: { chat: number; msg: number; thread: number; ownerPost: boolean; biz?: string; text?: string; fail?: string }) {
+async function dibiDeliver(env: Env, d: { chat: number; msg: number; thread: number; ownerPost: boolean; biz?: string; text?: string; fail?: string; paid?: boolean }) {
   if (d.ownerPost && (await hub(env).laptopAlive())) {
     await hub(env).pushDibi({ chat_id: d.chat, message_id: d.msg, ...(d.text ? { text: d.text } : { fail: d.fail || "" }) });
     return;
   }
-  await dibiSend(env, d.chat, d.msg, d.thread, d.text ?? failText(d.fail || ""), d.biz || "");
+  let text = d.text;
+  if (text === undefined) {
+    const owner = Number(env.TG_OWNER_ID);
+    const balance = /balance|402/i.test(d.fail || "");
+    // Soniox out of credit: only the owner hears about it (once an hour); everyone else gets a neutral message.
+    if (balance && d.chat !== owner && (await hub(env).claimKey("sxbal" + Math.floor(Date.now() / 3600_000)))) {
+      await dtg(env, "sendMessage", { chat_id: owner, text: "⚠️ اعتبار سونیکس تموم شده و دیبی برای مشتری‌ها کار نمی‌کنه. از console.soniox.com شارژش کن." });
+    }
+    text = d.chat === owner || !balance ? failText(d.fail || "")
+      : "الان نتونستم تبدیلش کنم؛ چند دقیقه دیگه دوباره بفرست." + (d.paid ? " اعتبارت کم نشد." : "");
+    if (d.paid && !balance) text += " اعتبارت کم نشد.";
+  }
+  await dibiSend(env, d.chat, d.msg, d.thread, text, d.biz || "");
 }
 
 // Long transcripts (2026-11-17, owner): text that does not fit in ONE Telegram message (4096 chars) is sent as a
