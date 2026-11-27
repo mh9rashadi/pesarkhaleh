@@ -532,7 +532,7 @@ async function dibiWebhook(req: Request, env: Env, _ctx: ExecutionContext): Prom
     const sec = Math.max(1, a.duration || Math.ceil((a.file_size || 0) / 16000) || 60);
     const who = dibiUserOf(m.from);
     const use = await dibiShopCall(env, "/api/use", { id: m.from.id, name: who.name, username: who.username,
-      sec, chat: m.chat.id, msg: m.message_id, priv, reply: target !== m, thread });
+      sec, chat: m.chat.id, msg: m.message_id, priv, reply: target !== m, thread, kind: priv ? "pv" : "group" });
     if (use && !use.ok) return new Response("ok"); // the shop already told the user
     if (!use) console.error("dibi shop unreachable; serving anyway", m.from.id);
     if (use) charged = { sec, from: use.from };
@@ -617,7 +617,7 @@ async function dibiBusiness(req: Request, env: Env, m: any) {
     const sec = Math.max(1, a.duration || Math.ceil((a.file_size || 0) / 16000) || 60);
     const who = dibiUserOf(user);
     // priv/reply false: the shop must not write into the business chat; we tell the user in the bot's own chat.
-    const use = await dibiShopCall(env, "/api/use", { id: user.id, name: who.name, username: who.username, sec, chat: user.id, msg: 0, priv: false, reply: false });
+    const use = await dibiShopCall(env, "/api/use", { id: user.id, name: who.name, username: who.username, sec, chat: user.id, msg: 0, priv: false, reply: false, kind: "biz" });
     if (use && !use.ok) {
       await dtg(env, "sendMessage", { chat_id: user.id, text: "اعتبار دیبی‌ات برای این ویس کافی نیست 🙂 /buy" });
       return;
@@ -713,7 +713,7 @@ async function dibiAdmin(env: Env, m: any, text: string): Promise<boolean> {
     else await say("این کانتکت تلگرام نداره یا آیدیش معلوم نیست.");
     return true;
   }
-  if (/^\/(sales|setplans|setcard|settrial|gift)/.test(text)) { await dibiShopCall(env, "/api/update", { update: { message: m } }); return true; }
+  if (/^\/(sales|user|report|setplans|setcard|settrial|gift)(\s|@|$)/.test(text)) { await dibiShopCall(env, "/api/update", { update: { message: m } }); return true; }
   const cmd = text.match(/^\/(add|remove|del)(?:@\w+)?\s*(\S*)/);
   const bare = !cmd && /^(@\w{4,32}|\d{4,15})$/.test(text) ? text : "";
   if (!cmd && !bare) return false;
@@ -814,7 +814,9 @@ async function dibiSetup(req: Request, env: Env) {
     scope: { type: "chat", chat_id: owner },
     commands: [
       { command: "panel", description: "مدیریت آدم‌ها" },
-      { command: "sales", description: "فروش و مشترک‌ها" },
+      { command: "sales", description: "پنل فروش و مصرف" },
+      { command: "user", description: "کارت کاربر: /user آیدی یا @یوزرنیم" },
+      { command: "report", description: "گزارش روزانه همین الان" },
       { command: "gift", description: "هدیه: /gift آیدی روز ساعت" },
       { command: "add", description: "دادن دسترسی: /add آیدی یا @یوزرنیم" },
       { command: "remove", description: "گرفتن دسترسی: /remove آیدی" },
