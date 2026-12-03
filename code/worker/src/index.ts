@@ -486,6 +486,25 @@ async function dibiReply(env: Env, chat: number, replyTo: number, thread: number
 const audioOf = (m: any) => m?.voice || m?.audio || m?.video_note || m?.video
   || (m?.document && /^(audio|video)\//.test(m.document.mime_type || "") ? m.document : null);
 
+// What Dibi does for the user (2026-12-03). Same points as DIBI_PITCH in ~/dibi-shop (HTML there, plain text here).
+const DIBI_PITCH =
+  "⏱ وقتت رو هدر نده: ویس ۵ دقیقه‌ای رو در چند ثانیه بخون، نه با گوش دادن.\n" +
+  "🤫 بی‌صدا بفهم: تو جلسه، مترو یا کتابخونه هم بدون هدفون می‌فهمی چی گفتن.\n" +
+  "📋 صورتجلسه‌ی آماده: جلسه یا کلاس رو ضبط کن و بفرست؛ زیر متن دکمه‌ی «صورتجلسه» رو بزن و خلاصه، تصمیم‌ها و کارهای بعدی رو تحویل بگیر " +
+  "(قالب جلسه، کلاس، مصاحبه، تماس فروش، یا قالب خودت با /template).\n" +
+  "👥 چند نفره هم بلدم: تو صدای طولانی گوینده‌ها رو جدا می‌نویسم.\n" +
+  "🎬 هر فایلی: ویس، فایل صوتی، ویدیو و ویدیومسیج تا ۲۰ مگابایت؛ فارسی و انگلیسی.";
+// Bot profile: short = under the name / in shares (≤120), long = the empty chat before /start (≤512).
+const DIBI_SHORT_DESC = "ویس رو گوش نده، بخونش 🎙️ ویس، فایل صوتی و ویدیو رو به متن تبدیل می‌کنم و صورتجلسه‌ی آماده تحویل می‌دم.";
+const DIBI_DESC =
+  "ویس رو گوش نده، بخونش 🎙️\n\n" +
+  "⏱ ویس طولانی رو در چند ثانیه بخون\n" +
+  "🤫 بی‌صدا، بدون هدفون بفهم چی گفتن\n" +
+  "📋 از جلسه و کلاس صورتجلسه بگیر: خلاصه، تصمیم‌ها، کارهای بعدی\n" +
+  "👥 گوینده‌ها رو جدا می‌نویسم\n" +
+  "🎬 ویس، فایل صوتی و ویدیو؛ فارسی و انگلیسی\n\n" +
+  "🎁 دقیقه‌های اول رایگانه. «شروع» رو بزن و یه ویس بفرست.";
+
 const DIBI_CALL_HELP =
   "👥 تو گروه: اضافه‌م کن، بعد روی هر ویسی ریپلای کن و بنویس /dibi (یا @DibinevisBot). فقط همون ویس رو می‌نویسم.\n" +
   "💬 تو پیوی بقیه (تلگرام پریمیوم): Settings ← Telegram Business ← Chatbots ← دیبی رو اضافه کن. بعد تو هر پیوی روی ویس ریپلای کن و بنویس «دیبی»؛ متنش همون‌جا میاد.";
@@ -548,9 +567,7 @@ async function dibiWebhook(req: Request, env: Env, _ctx: ExecutionContext): Prom
 
   if (priv && /^\/(start|help)\b/.test(text)) {
     await dibiReply(env, m.chat.id, m.message_id, 0,
-      "سلام! من دیبی‌ام 🎙️ ویس، فایل صوتی، ویدیو یا ویدیو‌مسیج بفرست (تا ۲۰ مگابایت)، متنش رو برات می‌نویسم.\n\n"
-      + "📋 زیر متن‌های بلند دکمه‌ی «صورتجلسه» هست: قالب رو انتخاب کن (جلسه، کلاس، مصاحبه، تماس فروش یا قالب خودت) "
-      + "تا خلاصه، تصمیم‌ها و کارهای بعدی رو مرتب تحویل بگیری. قالب خودت: /template\n\n" + DIBI_CALL_HELP
+      "سلام! من دیبی‌ام 🎙️\nویس رو گوش نده، بخونش.\n\n" + DIBI_PITCH + "\n\n" + DIBI_CALL_HELP
       + (m.from?.id === ownerId ? "\n\n👑 پنل مدیریت آدم‌ها: /panel" : ""));
     return new Response("ok");
   }
@@ -865,7 +882,9 @@ async function dibiSetup(req: Request, env: Env) {
       { command: "start", description: "شروع" },
     ],
   });
-  return { hook, cmds, groups, own };
+  const desc = await dtg(env, "setMyDescription", { description: DIBI_DESC });
+  const short = await dtg(env, "setMyShortDescription", { short_description: DIBI_SHORT_DESC });
+  return { hook, cmds, groups, own, desc, short };
 }
 
 async function dibiSoniox(req: Request, env: Env, _ctx: ExecutionContext): Promise<Response> {
