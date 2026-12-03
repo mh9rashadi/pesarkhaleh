@@ -148,8 +148,36 @@ export class Hub extends DurableObject<Env> {
     return had;
   }
 
+  // دیبی minutes (2026-12-03): each delivered transcript is kept for DIBI_NOTE_DAYS under its own key, so the
+  // «📋 صورتجلسه» button can turn it into minutes later. Only the newest DIBI_NOTE_MAX are kept.
+  async noteSave(key: string, note: DibiNote): Promise<void> {
+    await this.ctx.storage.put("note:" + key, note);
+    const keys = (await this.ctx.storage.get<string[]>("noteKeys")) ?? [];
+    keys.push(key);
+    const drop = keys.splice(0, Math.max(0, keys.length - DIBI_NOTE_MAX));
+    if (drop.length) await this.ctx.storage.delete(drop.map((k) => "note:" + k));
+    await this.ctx.storage.put("noteKeys", keys);
+  }
 
+  async noteGet(key: string): Promise<DibiNote | null> {
+    const n = await this.ctx.storage.get<DibiNote>("note:" + key);
+    return n && Date.now() - n.at < DIBI_NOTE_DAYS * 86400_000 ? n : null;
+  }
+
+  // Each user's own template (/template): the headings their minutes should follow.
+  async tplGet(uid: number): Promise<string> {
+    return (await this.ctx.storage.get<Record<string, string>>("dibiTpl"))?.[uid] ?? "";
+  }
+
+  async tplSet(uid: number, tpl: string): Promise<void> {
+    const all = (await this.ctx.storage.get<Record<string, string>>("dibiTpl")) ?? {};
+    if (tpl) all[uid] = tpl; else delete all[uid];
+    await this.ctx.storage.put("dibiTpl", all);
+  }
 }
+
+type DibiNote = { text: string; chat: number; msg: number; at: number };
+const DIBI_NOTE_MAX = 300, DIBI_NOTE_DAYS = 7;
 
 type DibiUser = { name: string; username?: string; at: number; denied?: boolean };
 
@@ -442,16 +470,20 @@ function dibiChunks(text: string, n = 4000): string[] {
 }
 
 // Every part replies to the voice, so readers (call_sync.py) can collect the whole transcript.
-async function dibiReply(env: Env, chat: number, replyTo: number, thread: number, text: string, biz = "") {
-  for (const part of dibiChunks(text)) {
+// markup (inline buttons) goes on the last part only.
+async function dibiReply(env: Env, chat: number, replyTo: number, thread: number, text: string, biz = "", markup?: unknown) {
+  const parts = dibiChunks(text);
+  for (let i = 0; i < parts.length; i++) {
     await dtg(env, "sendMessage", {
       chat_id: chat, ...(thread && { message_thread_id: thread }), ...(biz && { business_connection_id: biz }),
-      reply_parameters: { message_id: replyTo, allow_sending_without_reply: true }, text: part,
+      reply_parameters: { message_id: replyTo, allow_sending_without_reply: true }, text: parts[i],
+      ...(markup && i === parts.length - 1 ? { reply_markup: markup } : {}),
     });
   }
 }
 
-const audioOf = (m: any) => m?.voice || m?.audio || m?.video_note
+// Ordinary video files too (2026-12-03, owner: «گرفتن فایل ویدیو»); the 20 MB bot download limit still applies.
+const audioOf = (m: any) => m?.voice || m?.audio || m?.video_note || m?.video
   || (m?.document && /^(audio|video)\//.test(m.document.mime_type || "") ? m.document : null);
 
 const DIBI_CALL_HELP =
@@ -482,7 +514,9 @@ async function dibiWebhook(req: Request, env: Env, _ctx: ExecutionContext): Prom
   const ownerId = Number(env.TG_OWNER_ID);
   if (u.callback_query) {
     if (await h.claimKey("u" + u.update_id)) {
-      if (String(u.callback_query.data || "").startsWith("s:")) await dibiShopCall(env, "/api/update", { update: u });
+      const data = String(u.callback_query.data || "");
+      if (data.startsWith("s:")) await dibiShopCall(env, "/api/update", { update: u });
+      else if (/^[nt]:/.test(data)) await dibiNoteCallback(env, u.callback_query);
       else await dibiCallback(env, u.callback_query, ownerId);
     }
     return new Response("ok");
@@ -503,6 +537,9 @@ async function dibiWebhook(req: Request, env: Env, _ctx: ExecutionContext): Prom
   const thread = m.is_topic_message ? m.message_thread_id : 0;
   const text = (m.text || "").trim();
 
+  // Own minutes template, for everyone (paid or not): /template <headings> · /template (show) · /template حذف
+  if (priv && m.from && /^\/template(@\w+)?(\s|$)/.test(text)) { await dibiTemplateCmd(env, m, text); return new Response("ok"); }
+
   // Owner's admin panel (private chat only). Forwarded voices still get transcribed below.
   if (priv && m.from?.id === ownerId && !audioOf(m) && (await dibiAdmin(env, m, text))) return new Response("ok");
 
@@ -511,7 +548,9 @@ async function dibiWebhook(req: Request, env: Env, _ctx: ExecutionContext): Prom
 
   if (priv && /^\/(start|help)\b/.test(text)) {
     await dibiReply(env, m.chat.id, m.message_id, 0,
-      "سلام! من دیبی‌ام 🎙️ ویس، فایل صوتی یا ویدیو‌مسیج بفرست، متنش رو برات می‌نویسم.\n\n" + DIBI_CALL_HELP
+      "سلام! من دیبی‌ام 🎙️ ویس، فایل صوتی، ویدیو یا ویدیو‌مسیج بفرست (تا ۲۰ مگابایت)، متنش رو برات می‌نویسم.\n\n"
+      + "📋 زیر متن‌های بلند دکمه‌ی «صورتجلسه» هست: قالب رو انتخاب کن (جلسه، کلاس، مصاحبه، تماس فروش یا قالب خودت) "
+      + "تا خلاصه، تصمیم‌ها و کارهای بعدی رو مرتب تحویل بگیری. قالب خودت: /template\n\n" + DIBI_CALL_HELP
       + (m.from?.id === ownerId ? "\n\n👑 پنل مدیریت آدم‌ها: /panel" : ""));
     return new Response("ok");
   }
@@ -809,6 +848,7 @@ async function dibiSetup(req: Request, env: Env) {
     { command: "start", description: "شروع" },
     { command: "buy", description: "خرید اشتراک" },
     { command: "me", description: "اعتبار من" },
+    { command: "template", description: "قالب صورتجلسه‌ی خودم" },
   ] });
   const groups = await dtg(env, "setMyCommands", { scope: { type: "all_group_chats" },
     commands: [{ command: "dibi", description: "روی یه ویس ریپلای کن: متنش رو می‌نویسم" }] });
@@ -893,15 +933,115 @@ async function dibiDeliver(env: Env, d: { chat: number; msg: number; thread: num
       : "الان نتونستم تبدیلش کنم؛ چند دقیقه دیگه دوباره بفرست." + (d.paid ? " اعتبارت کم نشد." : "");
     if (d.paid && !balance) text += " اعتبارت کم نشد.";
   }
-  await dibiSend(env, d.chat, d.msg, d.thread, text, d.biz || "");
+  // «📋 صورتجلسه» under transcripts long enough to be worth it. Not in Business chats: the other person would see
+  // (and could press) the button there.
+  let markup: unknown;
+  if (d.text && !d.biz && d.text.length >= DIBI_NOTE_MIN) {
+    const key = crypto.randomUUID().replace(/-/g, "").slice(0, 12);
+    await hub(env).noteSave(key, { text: d.text, chat: d.chat, msg: d.msg, at: Date.now() });
+    markup = dibiNoteButton(key);
+  }
+  await dibiSend(env, d.chat, d.msg, d.thread, text, d.biz || "", markup);
+}
+
+// ── دیبی minutes (2026-12-03, modelled on the Avaje app) ─────────────────────────────────────────────────────
+// Transcript → «📋 صورتجلسه» → pick a template → GLM writes summary / decisions / next steps under its headings.
+// Buttons: n:<key> = show templates, t:<key>:<tpl> = write it, t:<key>:x = back. Free (company GLM), no credit used.
+const DIBI_NOTE_MIN = 300;
+const dibiNoteButton = (key: string) => ({ inline_keyboard: [[{ text: "📋 صورتجلسه", callback_data: `n:${key}` }]] });
+const DIBI_TPLS: Record<string, { label: string; heads: string }> = {
+  m: { label: "🗂 جلسه", heads: "خلاصه‌ی جلسه\nتصمیم‌هایی که گرفته شد\nکارهای بعدی (هر کار با ☐، و اگر گفته شده: مسئول و مهلت)\nسؤال‌ها و موضوع‌های باز" },
+  c: { label: "🎓 کلاس", heads: "موضوع\nنکته‌های اصلی به ترتیب درس\nتعریف‌ها و فرمول‌ها\nمثال‌ها\nتکلیف، مهلت‌ها و نکته‌های امتحانی" },
+  i: { label: "🎤 مصاحبه", heads: "معرفی فرد\nسؤال‌ها و جواب‌های کلیدی\nنقطه‌های قوت\nنگرانی‌ها\nجمع‌بندی و قدم بعدی" },
+  s: { label: "📞 تماس فروش", heads: "مشتری و نیازش\nاعتراض‌ها و نگرانی‌ها\nعددها و شرایطی که گفته شد\nتوافق‌ها\nقدم بعدی (هر کار با ☐)" },
+};
+
+function dibiTplKeyboard(key: string) {
+  const b = (t: string) => ({ text: t === "u" ? "✏️ قالب من" : DIBI_TPLS[t].label, callback_data: `t:${key}:${t}` });
+  return { inline_keyboard: [[b("m"), b("c")], [b("i"), b("s")], [b("u"), { text: "↩️ بستن", callback_data: `t:${key}:x` }]] };
+}
+
+async function dibiNoteCallback(env: Env, q: any) {
+  const answer = (t = "", alert = false) => dtg(env, "answerCallbackQuery", { callback_query_id: q.id, text: t, show_alert: alert });
+  const [act, key, tpl] = String(q.data || "").split(":");
+  const msg = q.message;
+  const note = await hub(env).noteGet(key);
+  if (!note) {
+    await answer("این متن دیگه پیش من نیست (فقط ۷ روز نگه می‌دارم). ویس رو دوباره بفرست.", true);
+    if (msg) await dtg(env, "editMessageReplyMarkup", { chat_id: msg.chat.id, message_id: msg.message_id, reply_markup: { inline_keyboard: [] } });
+    return;
+  }
+  const setMarkup = (rm: unknown) => msg && dtg(env, "editMessageReplyMarkup", { chat_id: msg.chat.id, message_id: msg.message_id, reply_markup: rm });
+  if (act === "n") { await answer("قالب رو انتخاب کن"); await setMarkup(dibiTplKeyboard(key)); return; }
+  if (tpl === "x") { await answer(); await setMarkup(dibiNoteButton(key)); return; }
+  let heads = DIBI_TPLS[tpl]?.heads || "";
+  if (tpl === "u") {
+    heads = await hub(env).tplGet(q.from.id);
+    if (!heads) {
+      await answer("هنوز قالب خودت رو نساختی. تو پیوی دیبی بنویس:\n/template\nو بعدش تیترهات رو، هر کدوم یه خط.", true);
+      return;
+    }
+  }
+  if (!heads) { await answer(); return; }
+  await answer("دارم می‌نویسم… ✍️");
+  await setMarkup(dibiNoteButton(key));
+  const thread = msg?.is_topic_message ? msg.message_thread_id : 0;
+  await dtg(env, "sendChatAction", { chat_id: note.chat, ...(thread && { message_thread_id: thread }), action: "typing" });
+  const out = await dibiMinutes(env, note.text, heads);
+  await dibiReply(env, note.chat, msg?.message_id || note.msg, thread,
+    out ? "📋 صورتجلسه\n\n" + out : "نتونستم صورتجلسه رو بنویسم، چند دقیقه دیگه دوباره دکمه رو بزن.");
+}
+
+async function dibiMinutes(env: Env, text: string, heads: string): Promise<string> {
+  if (!env.HOOSH_AUTH_TOKEN) return "";
+  try {
+    const r = await fetch("https://claude.flearning.ir/v1/messages", {
+      method: "POST",
+      headers: {
+        "x-api-key": env.HOOSH_AUTH_TOKEN, Authorization: `Bearer ${env.HOOSH_AUTH_TOKEN}`,
+        "anthropic-version": "2023-06-01", "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        model: "glm-5.3", max_tokens: 4000,
+        system: "You turn transcripts of meetings, classes, interviews and calls into clean notes. Write in the transcript's " +
+          "own language (usually Persian). Use EXACTLY the headings given by the user, in that order, each on its own line " +
+          "followed by short lines starting with «• » (or «☐ » where the heading asks for it). Only facts from the transcript: " +
+          "never invent names, numbers, owners or deadlines; if a heading has nothing in the transcript write «• چیزی گفته نشد». " +
+          "Plain text for Telegram: no markdown, no bold, no tables, no intro or closing line.",
+        messages: [{ role: "user", content: "تیترها:\n" + heads + "\n\nمتن پیاده‌شده:\n\n" + text.slice(0, 120_000) }],
+      }),
+      signal: AbortSignal.timeout(120_000),
+    });
+    const j = (await r.json()) as any;
+    if (!r.ok) { console.error("dibi minutes", r.status, JSON.stringify(j).slice(0, 200)); return ""; }
+    const out = (j.content || []).filter((b: any) => b.type === "text").map((b: any) => b.text).join("").trim();
+    return out.replace(/\*\*/g, "").replace(/^#+\s*/gm, "");
+  } catch (e) { console.error("dibi minutes", (e as Error).message); return ""; }
+}
+
+async function dibiTemplateCmd(env: Env, m: any, text: string) {
+  const say = (t: string) => dibiReply(env, m.chat.id, m.message_id, 0, t);
+  const arg = text.replace(/^\/template(@\w+)?/, "").trim();
+  const h = hub(env);
+  if (/^(حذف|پاک|delete|clear)$/i.test(arg)) { await h.tplSet(m.from.id, ""); await say("قالبت پاک شد 🗑"); return; }
+  if (!arg) {
+    const cur = await h.tplGet(m.from.id);
+    await say((cur ? "✏️ قالب فعلی‌ات:\n" + cur + "\n\n" : "هنوز قالب خودت رو نساختی.\n\n")
+      + "برای ساختن یا عوض کردنش بنویس /template و بعدش تیترهات رو، هر کدوم یه خط. مثلاً:\n"
+      + "/template\nخلاصه\nمشکل‌های مشتری\nقول‌هایی که دادیم\nکارهای بعدی ☐\n\nپاک کردن: /template حذف");
+    return;
+  }
+  const tpl = arg.split("\n").map((s) => s.trim()).filter(Boolean).slice(0, 15).map((s) => s.slice(0, 120)).join("\n");
+  await h.tplSet(m.from.id, tpl);
+  await say("✅ قالبت ذخیره شد:\n" + tpl + "\n\nزیر هر متن بلند: «📋 صورتجلسه» ← «✏️ قالب من».");
 }
 
 // Long transcripts (2026-11-17, owner): text that does not fit in ONE Telegram message (4096 chars) is sent as a
 // .txt file replying to the voice, with a short summary as the caption (GLM via HooshCode). If the summary fails,
 // the caption says so; the file always goes out. If the file upload fails, fall back to chunked messages.
 const TG_MAX = 4096, CAPTION_MAX = 1024;
-async function dibiSend(env: Env, chat: number, replyTo: number, thread: number, text: string, biz = "") {
-  if (text.length <= TG_MAX) { await dibiReply(env, chat, replyTo, thread, text, biz); return { mode: "text" }; }
+async function dibiSend(env: Env, chat: number, replyTo: number, thread: number, text: string, biz = "", markup?: unknown) {
+  if (text.length <= TG_MAX) { await dibiReply(env, chat, replyTo, thread, text, biz, markup); return { mode: "text" }; }
   await dtg(env, "sendChatAction", { chat_id: chat, ...(thread && { message_thread_id: thread }), ...(biz && { business_connection_id: biz }), action: "upload_document" });
   const summary = await dibiSummary(env, text);
   let caption = "📄 متن کامل توی فایل.\n\n" + (summary ? "خلاصه:\n" + summary : "(خلاصه آماده نشد.)");
@@ -914,6 +1054,7 @@ async function dibiSend(env: Env, chat: number, replyTo: number, thread: number,
   if (thread) fd.append("message_thread_id", String(thread));
   if (replyTo) fd.append("reply_parameters", JSON.stringify({ message_id: replyTo, allow_sending_without_reply: true }));
   fd.append("caption", caption);
+  if (markup && !extra) fd.append("reply_markup", JSON.stringify(markup));
   fd.append("document", new Blob(["\uFEFF" + text], { type: "text/plain; charset=utf-8" }), `dibi_${stamp}.txt`);
   let ok = false;
   for (let i = 0; i < 3 && !ok; i++) {
@@ -925,8 +1066,8 @@ async function dibiSend(env: Env, chat: number, replyTo: number, thread: number,
       if (!ok && r.status < 500) break;
     } catch (e) { console.error("dibi sendDocument", (e as Error).message); }
   }
-  if (!ok) { await dibiReply(env, chat, replyTo, thread, text, biz); return { mode: "chunks", summary: !!summary }; }
-  if (extra) await dibiReply(env, chat, replyTo, thread, extra, biz);
+  if (!ok) { await dibiReply(env, chat, replyTo, thread, text, biz, markup); return { mode: "chunks", summary: !!summary }; }
+  if (extra) await dibiReply(env, chat, replyTo, thread, extra, biz, markup);
   return { mode: "file", summary: !!summary };
 }
 
