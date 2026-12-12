@@ -84,6 +84,9 @@
   in .env maps keys to existing thread ids (the Bot API cannot list topics). Only keys missing from it are created
   by the bot (with a one-line intro); a deleted topic is recreated. Gotcha: without TG_TOPICS the bot created a
   duplicate set next to the owner's topics (cleaned up 2026-10-30).
+- Topic «🎓 کلاس» (thread 1878, created 2026-12-12 by `~/class-listener/tg.mjs`, NOT in TG_TOPICS): the class-listener
+  tool posts live class alerts there (called by name, attendance, actions, reply drafts, end-of-class notes) via the bot
+  token from this .env. If the owner writes in it, the bridge treats it as an ordinary `tg:#1878` session. See skill class-listener.
 - Destinations are strings: `gap`, `tg` (owner DM), `tg:<topic>`, `tg:#<thread>` (the topic the owner wrote in,
   0 = General). `reply()`, typing, outbox files all go there via `tgSend()`/`tgDest()`. If the group is unusable,
   output falls back to the DM.
