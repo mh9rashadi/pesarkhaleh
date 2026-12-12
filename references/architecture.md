@@ -186,8 +186,11 @@
   `brain/contacts/<id>.md`. Takes effect on the guest's next message. `relation` is shown to the guest runner.
   (First case 2026-10-29: the owner's mother, card says to call her «خاله‌جان».)
 - **Parda DB for granted guests (2026-12-12, Ali Rajabi approved)**: `!grant <id|name> parda` (alias `data`) lets a
-  guest ask for Parda data in the bot DM. The guest model stays tool-less; it writes `ACTION {"type":"parda.sql|csv|schema",...}`
-  lines, the bridge runs `parda-guest-q.py` (replica tunnel localhost:15432, read-only tx, 25 s timeout, SELECT/WITH only,
+  guest ask for Parda data in the bot DM. Such guests SKIP the guest runner entirely: `parda-agent.mjs` talks to the
+  Messages API with NATIVE tools (run_sql, describe_table, send_csv; up to 10 rounds; history = last 12 texts in
+  state.guests[id].pardaHist). Model: real Claude (`claude-opus-5-5` on api.anthropic.com) if `ANTHROPIC_API_KEY` is in .env,
+  else HooshCode `glm-5.3`; `PARDA_MODEL` overrides. First version (text ACTION lines inside the tool-less runner) FAILED:
+  GLM ignored the protocol and kept saying «به داده‌های پردا دسترسی ندارم». Tools run through the bridge, which runs `parda-guest-q.py` (replica tunnel localhost:15432, read-only tx, 25 s timeout, SELECT/WITH only,
   one statement, blocklist of superuser functions like pg_read_file/set_config/pg_shadow; sql → 100 rows back to the model,
   csv → up to 5000 rows sent to the guest as a file, schema → tables/columns) and feeds results back (max 5 rounds) before
   the final answer. Tunnel down → bridge starts `~/.kube/parda-db.ps1` once (max every 5 min). Owner chose full data incl.

@@ -12,6 +12,7 @@ import {
 import { dirname, join, basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { shellTopicName, SHELL_CMDS, SHELL_HELP, runShell } from './shell-cmds.mjs';
+import { pardaChat } from './parda-agent.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const env = Object.fromEntries(
@@ -692,6 +693,34 @@ function handleGuest(m) {
       if (g.count === limit + 1) await tgApi('sendMessage', { chat_id: m.chat.id, text: 'امروز دیگه بیشتر از این نمی‌تونم جواب بدم؛ پیامت رو به محمدحسین می‌رسونم 🙏' }).catch(() => {});
       saveState();
       return reply(`📨 ${who.name} (${id}) باز پیام داد (از سقف روزانه گذشته): «${text.slice(0, 500)}»`, tgTo('guests'));
+    }
+    // Parda data users: a dedicated data assistant with NATIVE tool calling (parda-agent.mjs), not the
+    // tool-less guest runner (whose model kept saying «به داده‌های پردا دسترسی ندارم», 2026-12-12).
+    // Real Claude if ANTHROPIC_API_KEY is set, else HooshCode GLM. No 📨 notices (owner's choice).
+    if (grant?.scopes.includes('parda')) {
+      const typing = setInterval(() => tgApi('sendChatAction', { chat_id: m.chat.id, action: 'typing' }).catch(() => {}), 5000);
+      tgApi('sendChatAction', { chat_id: m.chat.id, action: 'typing' }).catch(() => {});
+      let answer;
+      try {
+        const viaClaude = !!env.ANTHROPIC_API_KEY;
+        const r = await pardaChat({
+          apiBase: viaClaude ? 'https://api.anthropic.com' : env.HOOSH_BASE_URL,
+          apiKey: viaClaude ? env.ANTHROPIC_API_KEY : env.HOOSH_AUTH_TOKEN,
+          model: env.PARDA_MODEL || (viaClaude ? 'claude-opus-5-5' : 'glm-5.3'),
+          name: who.name || grant.name, text, history: g.pardaHist || [], log,
+          runTool: (kind, inp) => pardaAction(
+            kind === 'sql' ? { type: 'parda.sql', sql: inp.sql } : kind === 'csv' ? { type: 'parda.csv', sql: inp.sql, name: inp.name } : { type: 'parda.schema', table: inp.table },
+            grant, who.name),
+        });
+        g.pardaHist = r.history;
+        answer = r.answer;
+        log('parda guest', id, 'tools', r.tools);
+      } catch (e) { log('parda guest error', id, e.message); }
+      clearInterval(typing);
+      g.name = who.name; g.username = m.from.username; g.known = who.known; g.last = Date.now();
+      saveState();
+      await tgApi('sendMessage', { chat_id: m.chat.id, text: (answer || 'الان نتونستم جواب رو از دیتابیس دربیارم؛ چند دقیقه دیگه دوباره بپرسید.').slice(0, 4000) }).catch((e) => log(e.message));
+      return;
     }
     const card = who.known ? await contactCard(who, id) : '';
     const hooks = who.known ? contactHooks(who, m.from) : '';
