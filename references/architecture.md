@@ -193,8 +193,8 @@
   GLM ignored the protocol and kept saying «به داده‌های پردا دسترسی ندارم». Tools run through the bridge, which runs `parda-guest-q.py` (replica tunnel localhost:15432, read-only tx, 25 s timeout, SELECT/WITH only,
   one statement, blocklist of superuser functions like pg_read_file/set_config/pg_shadow; sql → 100 rows back to the model,
   csv → up to 5000 rows sent to the guest as a file, schema → tables/columns) and feeds results back (max 5 rounds) before
-  the final answer. Tunnel down → bridge starts `~/.kube/parda-db.ps1` once (max every 5 min). Owner chose full data incl.
-  personal fields and **no 📨 notices** for these users; every query is logged to `brain/parda-queries.log` (local only).
+  the final answer. **SELLER DATA ONLY (owner, 2026-12-12)**: parda-guest-q.py runs `EXPLAIN (VERBOSE, FORMAT JSON)` first and refuses any plan touching buyer tables (checkout_sessions, daily_buyers, buyer_journeys, ig_dm_archive, care_*, inbound_comment_events, …), buyer columns (recipient_*, buyer_*, address_*, sender/commenter/author ids, payloads, …), whole-row refs (x.*), or journey_events without `journey = 'seller'|'admin'` (no OR/NOT); scans emitting a full physical tlist under a projecting parent are not counted. Buyer tables/columns are also hidden from describe_table/list. Tested 17 bypass attempts blocked. Tunnel down → bridge starts `~/.kube/parda-db.ps1` once (max every 5 min). Owner chose seller data incl.
+  sellers' personal fields (NO buyer data) and **no 📨 notices** for these users; every query is logged to `brain/parda-queries.log` (local only).
   Granted: خانم جعفرزاده @iAtiieh (1394336161), علی کیامنش @Alikia16 (6746515018). Daily cap 150 (grant).
 - Commands: `!guests [on|off]`, `!block <id>`, `!unblock <id>`, `!forget <id>`, `!contacts`.
 - Laptop off → secretary mode: guests' messages are queued and answered when the laptop is back.

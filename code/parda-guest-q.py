@@ -7,7 +7,7 @@ The bridge (not the guest model) runs this. SQL comes on stdin.
 Connects to the REPLICA tunnel (localhost:15432) in a read-only transaction with a statement timeout.
 Exit 2 = refused by the guard, 3 = DB unreachable, 1 = query error.
 """
-import sys, re, csv, pathlib
+import sys, re, csv, json, pathlib
 
 try:
     import psycopg
@@ -26,6 +26,93 @@ BLOCK = re.compile(r"""\b(
     pg_replication\w*|pg_create\w*|pg_drop\w*|pg_switch_wal|txid_current|query_to_xml\w*|
     current_setting|pg_import_system_collations|pg_backup\w*
 )\b""", re.I | re.X)
+
+
+# --- SELLER DATA ONLY (owner, 2026-12-12): guests must never query buyer data. Enforced on Postgres's own
+# EXPLAIN (VERBOSE) plan, so it also catches SELECT *, views, CTEs, subqueries and whole-row refs like to_jsonb(o).
+BUYER_TABLES = {
+    "buyer_journeys", "daily_buyers", "checkout_sessions", "checkout_basket_lines", "aap_accounts", "credit_approvals",
+    "bnpl_quotes", "care_contacts", "care_contact_aliases", "care_prospects", "care_newcomer_queue", "cart_nudge_claims",
+    "connect_in_replies", "ig_dm_archive", "ig_dm_thread_refusals", "ig_p2_comment_ctx", "ig_story_asks",
+    "ig_story_bindings", "inbound_comment_events", "rescue_sms", "sso_return_hints", "assist_events_out",
+    "assist_threads", "ig_outbound_attempts", "inbound_deliveries", "native_signin_limits", "viewed_prices",
+    "pg_auth_mon", "postgres_log",
+}
+BUYER_TABLE_RE = re.compile(r"^(postgres_log_\d+|failed_authentication_\d+)$")
+BUYER_COLS = {
+    "recipient_name", "recipient_mobile", "recipient_address", "recipient_postal", "recipient_id",
+    "buyer_basalam_id", "buyer_mobile", "buyer_token_enc", "buyer_display_name", "buyer_id",
+    "saved_addresses_enc", "saved_addresses_until", "address_id", "address_typed", "address_arm",
+    "address_after_pay", "address_given_at", "address_source", "shipping_option_city",
+    "commenter_id", "sender_id", "sender_ref", "first_sender_ref", "agree_senders", "author_id", "author_username",
+    "comment_text", "raw_body", "conversation_ref", "session_ref", "ua_family", "provider_request", "request_json",
+    "payload", "body", "person_id", "tracking_ref",
+}
+BUYER_COL_RE = re.compile(r"\b(" + "|".join(sorted(BUYER_COLS)) + r")\b")
+WHOLE_ROW_RE = re.compile(r"\b\w+\.\*")
+SELLER_JOURNEY_RE = re.compile(r"journey\)?\s*=\s*'(seller|admin)'")
+BUYER_MSG = "دیتای خریدارها در دسترس نیست؛ فقط دیتای فروشنده‌ها و آمار فروش"
+
+
+def buyer_free(cur, sql):
+    """None if the plan touches no buyer table/column, else a refusal message."""
+    try:
+        cur.execute("EXPLAIN (VERBOSE, FORMAT JSON) " + sql)
+    except Exception as e:
+        return "خطای کوئری: " + str(e).strip()[:600]
+    plan = cur.fetchone()[0]
+    if isinstance(plan, str):
+        plan = json.loads(plan)
+    cur.execute("select table_name, count(*) from information_schema.columns where table_schema='public' group by 1")
+    ncols = dict(cur.fetchall())
+    # A scan may emit the table's full "physical tlist" even when the query uses few columns. That is harmless
+    # when the parent node projects (joins, aggregates, Hash feeding a join): what is really used shows up in the
+    # parent's own Output/conditions, which are checked. Under pass-through parents (Limit, Sort, Subquery Scan,
+    # CTE, top level …) the full list IS the result and is checked.
+    PROJECTING = {"Hash Join", "Nested Loop", "Merge Join", "Aggregate", "Group", "Hash"}
+
+    def physical_tlist(node):
+        out = node.get("Output") or []
+        rel = node.get("Relation Name")
+        if rel:
+            return len(out) == ncols.get(rel, -1)
+        # Hash / Materialize carrying a child's physical tlist
+        ch = (node.get("Plans") or [None])[0]
+        return bool(ch) and physical_tlist(ch) and len(out) == len(ch.get("Output") or [])
+
+    def walk(node, parent_type=None):
+        rel = node.get("Relation Name")
+        if rel and (rel in BUYER_TABLES or BUYER_TABLE_RE.match(rel)):
+            return f"{BUYER_MSG} (جدول {rel})"
+        if rel == "journey_events":
+            conds = " ".join(str(node.get(k, "")) for k in ("Filter", "Index Cond", "Recheck Cond"))
+            if not SELLER_JOURNEY_RE.search(conds) or re.search(r"\bOR\b|\bNOT\b", conds):
+                return f"{BUYER_MSG} (از journey_events فقط با شرط journey = 'seller' یا 'admin')"
+        skip_output = parent_type in PROJECTING and physical_tlist(node)
+        for k, v in node.items():
+            if k in ("Plans", "Alias", "Relation Name", "Schema", "Node Type", "Parent Relationship"):
+                continue
+            if k == "Output" and skip_output:
+                continue
+            s = json.dumps(v, ensure_ascii=False)
+            m = BUYER_COL_RE.search(s)
+            if m:
+                return f"{BUYER_MSG} (ستون {m.group(1)})"
+            if WHOLE_ROW_RE.search(s):
+                return "کل ردیف (x.*) مجاز نیست؛ ستون‌ها را نام ببر"
+        for ch in node.get("Plans", []) or []:
+            # InitPlan/SubPlan roots are results of their own (scalar subqueries, CTEs): never skip their Output.
+            pt = None if ch.get("Parent Relationship") in ("InitPlan", "SubPlan") else node.get("Node Type")
+            r = walk(ch, pt)
+            if r:
+                return r
+        return None
+
+    for p in plan:
+        r = walk(p.get("Plan", {}))
+        if r:
+            return r
+    return None
 
 
 def strip_comments(sql):
@@ -80,16 +167,24 @@ def main():
                     print("اسم جدول نامعتبر"); sys.exit(2)
                 cur.execute("""select column_name, data_type from information_schema.columns
                                where table_schema='public' and table_name=%s order by ordinal_position""", (t,))
-                rows = cur.fetchall()
+                if t in BUYER_TABLES or BUYER_TABLE_RE.match(t):
+                    print(BUYER_MSG); return
+                rows = [(c, d) for c, d in cur.fetchall() if c not in BUYER_COLS]
                 print("\n".join(f"{c}\t{d}" for c, d in rows) or "چنین جدولی نیست")
             else:
                 cur.execute("""select relname, n_live_tup from pg_stat_user_tables
                                where schemaname='public' order by relname""")
-                print("\n".join(f"{r}\t~{n}" for r, n in cur.fetchall()))
+                print("\n".join(f"{r}\t~{n}" for r, n in cur.fetchall()
+                                if r not in BUYER_TABLES and not BUYER_TABLE_RE.match(r)))
             return
         sql, err = guard(sys.stdin.read())
         if err:
             print("رد شد: " + err); sys.exit(2)
+        bad = buyer_free(cur, sql)
+        if bad:
+            if bad.startswith("خطای"):
+                print(bad); sys.exit(1)
+            print("رد شد: " + bad); sys.exit(2)
         try:
             cur.execute(sql)
         except Exception as e:
