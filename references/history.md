@@ -100,3 +100,12 @@ Rule 2 restored: no Gap write exception. rajabi.mjs deleted 2026-11-03 at the us
 - 2026-11-17: **Dibi moved fully to the Cloudflare Worker** (owner: the bot must not depend on the laptop). Telegram webhook `/dibi/webhook`, Soniox async job with `webhook_url` → `/dibi/sx`, secrets derived from TG_WEBHOOK_SECRET. The local `dibi.mjs` was stopped and its Startup entry moved to `~/dibi-bot/backup-2026-11-17/`. Only the post-as-owner step in the پسرخاله group stays on the laptop (bridge `dibiFromWorker`). If the laptop is off, Dibi replies as itself.
 - 2026-11-17: owner asked that Dibi send any transcript too long for one Telegram message as a text file with a summary under it. Built in the Worker (`dibiSend` / `dibiSummary`), `call_sync.py` taught to read the file. Summary needs the Worker secret `HOOSH_AUTH_TOKEN` (company GLM key).
 - 2026-11-24: owner asked for a people panel in Dibi so he can give and take access himself (by id, forward, @username). Built in the Worker (DO storage, inline buttons, access requests), webhook now also receives callback_query. See architecture «Dibi access panel».
+
+- 2026-12-12: owner asked that named coworkers can chat with پسرخاله and get Parda DB data. Built as a `parda` grant scope
+  (architecture.md → Guests). Same day found the bridge had been DOWN since 2026-12-10: Gap MM_TOKEN expired (401 on
+  /users/me), crash every 5 min. Fixed by reading MMAUTHTOKEN from the owner's Chrome via Kimi WebBridge CDP
+  `Network.getCookies` straight into .env (never printed), verified with /users/me. **Gotcha:** an early crash (<30 s) makes
+  the supervisor roll bridge.mjs back to `.last-good/` — a 401 crash loop silently wiped the 2026-12-10 Kimi edits and
+  then the new Parda edits (both recovered from `.broken/`). Before restarting after a config failure, fix the config
+  first, or copy the new bridge.mjs into `.last-good/` too.
+

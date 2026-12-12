@@ -185,6 +185,14 @@
   tells it to write `brain/contacts.json` `{id: {name, relation, skill?}}` + a public-safe card in
   `brain/contacts/<id>.md`. Takes effect on the guest's next message. `relation` is shown to the guest runner.
   (First case 2026-10-29: the owner's mother, card says to call her «خاله‌جان».)
+- **Parda DB for granted guests (2026-12-12, Ali Rajabi approved)**: `!grant <id|name> parda` (alias `data`) lets a
+  guest ask for Parda data in the bot DM. The guest model stays tool-less; it writes `ACTION {"type":"parda.sql|csv|schema",...}`
+  lines, the bridge runs `parda-guest-q.py` (replica tunnel localhost:15432, read-only tx, 25 s timeout, SELECT/WITH only,
+  one statement, blocklist of superuser functions like pg_read_file/set_config/pg_shadow; sql → 100 rows back to the model,
+  csv → up to 5000 rows sent to the guest as a file, schema → tables/columns) and feeds results back (max 5 rounds) before
+  the final answer. Tunnel down → bridge starts `~/.kube/parda-db.ps1` once (max every 5 min). Owner chose full data incl.
+  personal fields and **no 📨 notices** for these users; every query is logged to `brain/parda-queries.log` (local only).
+  Granted: خانم جعفرزاده @iAtiieh (1394336161), علی کیامنش @Alikia16 (6746515018). Daily cap 150 (grant).
 - Commands: `!guests [on|off]`, `!block <id>`, `!unblock <id>`, `!forget <id>`, `!contacts`.
 - Laptop off → secretary mode: guests' messages are queued and answered when the laptop is back.
 

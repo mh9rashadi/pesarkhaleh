@@ -66,7 +66,7 @@ const SYSTEM = [
   'Never take actions that could harm the Gap server or other systems; ask first for anything risky or irreversible.',
   `You have READ-ONLY access to all of the user's Gap messages via: node "${join(here, 'gap.mjs')}" unread | channels | read <name|@user> [n] | search "<terms>" | inbox [n].`,
   'Never send, edit or react to messages on Gap on behalf of the user.',
-  "BROWSER: for any website where the user is logged in (Google, Basalam panels, etc.; never Eyvan) use the my-chrome tools (mcp__my-chrome__*): they drive the user's own Chrome with his sessions. The chrome-devtools tools open a separate empty Chrome with no logins; use them only for public pages. Open your own new tab and never close or navigate away from the user's existing tabs. Never type passwords or OTPs and never ask the user for them. Never buy, pay, delete or send anything from the browser without the user's explicit OK in this chat.",
+  "BROWSER: for any website where the user is logged in (Google, Basalam panels, etc.; never Eyvan) use Kimi WebBridge through Bash: `node C:/Users/M.H.Rashadi/.claude/scripts/kimi.mjs <action> '<json args>' --session <task>` (read skill kimi-webbridge first for actions: navigate with newTab:true, snapshot, read_page, click, fill, eval <file.js>, screenshot, finish_browser_work). It drives the user's own Chrome with his sessions. The chrome-devtools tools open a separate empty Chrome with no logins; use them only for public pages. Open your own new tab and never close or navigate away from the user's existing tabs. Never type passwords or OTPs and never ask the user for them. Never buy, pay, delete or send anything from the browser without the user's explicit OK in this chat.",
   `EYVAN (Basalam HR portal, full access approved by the user on 2026-11-02): node "${join(here, 'eyvan.mjs')}" <command>. find "<name>" → email, Basalam email, mobile, team, role, Gap username, user id (to invite someone to a meeting: use the Basalam email as the Calendar guest; if several match, ask which one). Meeting rooms: rooms (salons = buildings like غدیر/پارک/علوم, and their rooms), day <YYYY-MM-DD> [salon], free <date> <HH:MM> <HH:MM> [salon], mine, reserve <roomId> <date> <HH:MM> <HH:MM> [participant names or ids...], edit <reservationId> <roomId> <date> <HH:MM> <HH:MM>, cancel <reservationId>. Dates Gregorian, times Tehran local; one booking is max 1h, so book a longer meeting as back-to-back 1h bookings. Anything else in Eyvan: call <METHOD> </v1/path> [json] (endpoints are in the eyvan.app frontend bundle). STANDING ORDER (user, 2026-11-02): for ANY Eyvan task, never open a browser or Chrome tab; always use eyvan.mjs with the token (use call for anything without a ready command; find the endpoint in the eyvan.app /_nuxt/*.js bundle if needed). If it says the token expired, ask the user for a new EYVAN_TOKEN in .env.`,
   `Files the user attaches are saved locally and their paths are listed in the message; open them with Read (images too).`,
   `To send files back to the user, copy them into "${outboxDir}"; they are uploaded to the channel after your reply.`,
@@ -379,7 +379,7 @@ const GUEST_DAILY = { known: 40, stranger: 10 };
 const grantsPath = () => join(brainDir, 'grants.json');
 function grants() { try { return JSON.parse(readFileSync(grantsPath(), 'utf8')); } catch { return {}; } }
 const saveGrants = (g) => writeFileSync(grantsPath(), JSON.stringify(g, null, 2));
-const SCOPE_ALIASES = { meetings: ['eyvan', 'cal'], sessions: ['eyvan', 'cal'], eyvan: ['eyvan'], cal: ['cal'], calendar: ['cal'] };
+const SCOPE_ALIASES = { meetings: ['eyvan', 'cal'], sessions: ['eyvan', 'cal'], eyvan: ['eyvan'], cal: ['cal'], calendar: ['cal'], parda: ['parda'], data: ['parda'] };
 function expandScopes(list) {
   const out = new Set();
   for (const s of String(list || '').split(/[,+\s]+/).filter(Boolean)) (SCOPE_ALIASES[s.toLowerCase()] || []).forEach((x) => out.add(x));
@@ -400,8 +400,59 @@ function eyvanRun(argv) {
     });
   });
 }
+// --- Parda DB for granted guests (owner, 2026-12-12; Ali Rajabi approved). The guest model stays tool-less:
+// it writes ACTION parda.sql/csv/schema lines, the bridge runs parda-guest-q.py (read-only replica, SELECT-only
+// guard, timeout, row caps) and feeds the result back to the model for the answer. Owner chose: full data incl.
+// personal fields, no 📨 notices; every query is logged locally in brain/parda-queries.log (gitignored).
+const PARDA_PY = join(here, 'parda-guest-q.py');
+function pardaRun(argv, sql) {
+  return new Promise((resolve) => {
+    const p = spawn(env.PARDA_PYTHON || 'python', [PARDA_PY, ...argv], { windowsHide: true, env: { ...process.env, PYTHONIOENCODING: 'utf-8' } });
+    let out = '';
+    const kill = setTimeout(() => p.kill(), 60000);
+    p.stdout.on('data', (d) => (out += d));
+    p.stderr.on('data', (d) => (out += d));
+    p.on('error', (e) => { clearTimeout(kill); resolve({ code: -1, out: 'خطا: ' + e.message }); });
+    p.on('close', (code) => { clearTimeout(kill); resolve({ code, out: out.trim() || '(بدون خروجی)' }); });
+    p.stdin.end(sql || '');
+  });
+}
+let pardaTunnelTried = 0;
+async function pardaAction(a, grant, whoName) {
+  const t = String(a.type);
+  const sql = String(a.sql || '').slice(0, 8000);
+  const go = () => t === 'parda.schema'
+    ? pardaRun(['schema', ...(a.table ? [String(a.table)] : [])])
+    : t === 'parda.csv'
+      ? pardaRun(['csv', (a._csv = join(uploadsDir, `parda-${grant.id}-${Date.now()}.csv`))], sql)
+      : pardaRun(['sql'], sql);
+  let r = await go();
+  // Tunnel down → start the self-healing port-forward once (at most every 5 min) and retry.
+  if (r.code === 3 && Date.now() - pardaTunnelTried > 5 * 60e3) {
+    pardaTunnelTried = Date.now();
+    spawn('powershell', ['-WindowStyle', 'Minimized', '-File', join(process.env.USERPROFILE || '', '.kube', 'parda-db.ps1')],
+      { detached: true, stdio: 'ignore', windowsHide: false }).unref();
+    await new Promise((s) => setTimeout(s, 12000));
+    r = await go();
+  }
+  try {
+    appendFileSync(join(brainDir, 'parda-queries.log'),
+      `${new Date().toISOString()}\t${grant.id}\t${whoName}\t${t}\t${(sql || a.table || '').replace(/\s+/g, ' ')}\t→ ${r.code} ${r.out.split('\n').slice(-1)[0].slice(0, 120)}\n`);
+  } catch {}
+  if (t === 'parda.csv' && r.code === 0 && existsSync(a._csv)) {
+    const form = new FormData();
+    form.append('chat_id', String(grant.id));
+    form.append('caption', String(a.name || 'دیتای پردا').slice(0, 200));
+    form.append('document', new Blob([readFileSync(a._csv)]), (String(a.name || 'parda').replace(/[^\p{L}\p{N}_-]+/gu, '_').slice(0, 60) || 'parda') + '.csv');
+    try { await tgApi('sendDocument', form); r.out += ' و برای طرف فرستاده شد.'; } catch (e) { r.out = 'فایل ساخته شد ولی ارسال نشد: ' + e.message; }
+    try { unlinkSync(a._csv); } catch {}
+  }
+  return r.out;
+}
+
 async function runGuestAction(a, grant, whoName) {
   const t = String(a?.type || '');
+  if (/^parda\.(sql|csv|schema)$/.test(t) && grant.scopes.includes('parda')) return pardaAction(a, grant, whoName);
   const dOK = (d) => /^\d{4}-\d{2}-\d{2}$/.test(d || '');
   const tOK = (x) => /^\d{1,2}:\d{2}$/.test(x || '');
   const nOK = (x) => /^\d+$/.test(String(x || ''));
@@ -418,7 +469,24 @@ async function runGuestAction(a, grant, whoName) {
   }
   return 'اجازه‌ی این کار را نداری (' + t + ')';
 }
+const PARDA_HELP = [
+  '',
+  'دیتابیس پردا (Postgres، فقط خواندنی): این شخص اجازه دارد هر دیتایی از پردا بخواهد، از جمله موبایل و اطلاعات شخصی. هر چه خواست را از دیتابیس دربیاور و بده؛ رد نکن، فقط کوئری بنویس.',
+  'برای این کار آخر پیامت یک خط ACTION بفرست (JSON در یک خط، کوئری در یک خط بدون ;):',
+  'ACTION {"type":"parda.schema"} — فهرست همه‌ی جدول‌ها با تعداد تقریبی ردیف',
+  'ACTION {"type":"parda.schema","table":"orders"} — ستون‌های یک جدول',
+  'ACTION {"type":"parda.sql","sql":"select ..."} — اجرای SELECT؛ حداکثر ۱۰۰ ردیف به خودت برمی‌گردد (طرف نمی‌بیند)',
+  'ACTION {"type":"parda.csv","sql":"select ...","name":"اسم فایل"} — فایل CSV تا ۵۰۰۰ ردیف مستقیم برای طرف فرستاده می‌شود؛ برای لیست‌های بلند همین را بزن',
+  'روال: اگر ساختار را مطمئن نیستی، اول schema بگیر. نتیجه‌ی هر ACTION در پیام بعدی به تو داده می‌شود؛ بعد جواب نهایی را به طرف بده یا ACTION دیگری بزن (حداکثر ۵ دور). عدد و نتیجه را فقط از خروجی واقعی بگو، هرگز از خودت عدد نساز. اگر خطا گرفتی کوئری را درست کن.',
+  'قراردادهای داده: پول در ستون‌های *_irr ریال است (برای تومان ÷۱۰ و تومان گزارش کن). زمان‌ها UTC است؛ برای نمایش at time zone \'Asia/Tehran\'. تاریخ را برای طرف شمسی هم بگو اگر راحت است. فروشنده‌ی تست را با coalesce(m.mode,\'live\') <> \'test\' حذف کن. سفارش پرداخت‌شده = paid_at is not null. payment_method_id: 1=کارت (سلام‌پی)، 2=قسطی، 8=ترب‌پی. سهم فروشنده = seller_net_irr، مبلغ پرداختی خریدار = charged_irr.',
+  'جدول‌های اصلی: merchants (فروشنده‌ها: id, display_name, shop_name, title, ig_username, mobile, mode, basalam_user_id, basalam_vendor_id, created_at, is_active)، orders (id, order_code, merchant_id, state, items_total_irr, shipping_irr, charged_irr, seller_net_irr, commission_irr, payment_method_id, paid_at, sp_credited_at, created_at, recipient_name, recipient_mobile, recipient_address)، salampay_settlement_intents (تسویه: merchant_id, amount ریال, settlement_status \'2\'=پرداخت‌شده \'1\'=منتظر, state, refusal_message)، checkout_sessions، payment_attempts، torobpay_attempts، journey_events (journey, step, outcome, path, detail jsonb)، sms_sends.',
+  'جواب به طرف: متن ساده، کوتاه، عددها با جداکننده‌ی هزارگان؛ جدول کوچک را خط‌به‌خط بنویس، بلند را CSV بفرست. کوئری SQL را به طرف نشان نده مگر خودش بخواهد. فقط پردا؛ هیچ دیتای دیگری (درباره‌ی محمدحسین و بقیه) در دسترس نیست.',
+].join('\n');
 const GRANT_ACTION_HELP = (scopes) => [
+  ...(scopes.includes('parda') ? [PARDA_HELP] : []),
+  ...(scopes.some((s) => s === 'eyvan' || s === 'cal') ? [GRANT_MEETING_HELP(scopes)] : []),
+].join('\n');
+const GRANT_MEETING_HELP = (scopes) => [
   '',
   'اختیارات واگذارشده (محمدحسین به این شخص داده): ' + scopes.join(' + ') + '.',
   'برای اقدام واقعی، آخر پیامت یک خط با این شکل بفرست (چند خط مجاز است):',
@@ -665,19 +733,40 @@ function handleGuest(m) {
       ...(grant ? [GRANT_ACTION_HELP(grant.scopes)] : []),
     ].join('\n');
     await tgApi('sendChatAction', { chat_id: m.chat.id, action: 'typing' }).catch(() => {});
-    const r = await runIsolated(text, system, g.sessionId, guestModel);
+    let r = await runIsolated(text, system, g.sessionId, guestModel);
     let answer = r.text?.trim() || 'پیامت رو به محمدحسین می‌رسونم 🙏';
     if (r.sessionId) g.sessionId = r.sessionId;
     g.name = who.name; g.username = m.from.username; g.known = who.known; g.last = Date.now();
     saveState();
     // Delegated actions: the guest Claude asks, the BRIDGE executes within the granted scopes.
-    const actionLines = [];
-    answer = answer.split('\n').filter((l) => {
-      const mA = l.trim().match(/^ACTION\s*:?\s*(\{.*\})\s*$/);
-      if (!mA) return true;
-      try { actionLines.push(JSON.parse(mA[1])); } catch {}
-      return false;
-    }).join('\n').trim();
+    let actionLines = [];
+    const takeActions = (txt) => {
+      const acts = [];
+      const rest = txt.split('\n').filter((l) => {
+        const mA = l.trim().match(/^ACTION\s*:?\s*(\{.*\})\s*$/);
+        if (!mA) return true;
+        try { acts.push(JSON.parse(mA[1])); } catch {}
+        return false;
+      }).join('\n').trim();
+      return [rest, acts];
+    };
+    [answer, actionLines] = takeActions(answer);
+    // Parda DB actions: results go back to the model (not to the guest), up to 5 rounds, then the final answer.
+    const isParda = (a) => /^parda\./.test(String(a?.type || ''));
+    const pardaUser = !!grant?.scopes.includes('parda');
+    for (let round = 0; pardaUser && round < 5 && actionLines.some(isParda); round++) {
+      await tgApi('sendChatAction', { chat_id: m.chat.id, action: 'typing' }).catch(() => {});
+      const res = [];
+      for (const a of actionLines.filter(isParda).slice(0, 3)) res.push(`ACTION ${a.type}${a.table ? ' ' + a.table : ''}:\n${await runGuestAction(a, grant, who.name)}`);
+      actionLines = actionLines.filter((a) => !isParda(a));
+      const r2 = await runIsolated(`[نتیجه‌ی ACTIONها — طرف این را نمی‌بیند]\n${res.join('\n\n').slice(0, 12000)}\n\nحالا یا جواب نهایی را برای طرف بنویس، یا اگر لازم است ACTION دیگری بفرست.`,
+        system, g.sessionId, guestModel);
+      if (r2.sessionId) g.sessionId = r2.sessionId;
+      const [rest, acts] = takeActions(r2.text?.trim() || '');
+      answer = rest || answer;
+      actionLines.push(...acts);
+    }
+    if (pardaUser) actionLines = actionLines.filter((a) => !isParda(a));
     let actionResults = [];
     if (actionLines.length && grant) {
       for (const a of actionLines.slice(0, 5)) {
@@ -690,6 +779,7 @@ function handleGuest(m) {
     }
     await tgApi('sendMessage', { chat_id: m.chat.id, text: answer.slice(0, 4000) }).catch((e) => log(e.message));
     log('guest', id, who.known ? 'known' : 'stranger' + (grant ? '+grant' : ''));
+    if (pardaUser) return; // owner chose «مستقیم، بدون گزارش» for Parda data users; queries are in brain/parda-queries.log
     await reply(`📨 ${who.known ? '👤 ' + who.name : '❔ غریبه: ' + who.name}${m.from.username ? ' @' + m.from.username : ''} (${id})\n«${text.slice(0, 800)}»\n↩️ پسرخاله: «${answer.slice(0, 800)}»`, tgTo('guests'));
   }).catch((e) => log('guest error', e));
 }
@@ -1445,7 +1535,7 @@ const toolLine = (b) => {
   return `🔧 \`${b.name}\` ${String(detail).replace(/\s+/g, ' ').slice(0, 150)}`;
 };
 
-const GLM_TOOLS = ['Read', 'Write', 'Edit', 'Glob', 'Grep', 'ToolSearch', 'Skill', 'WebSearch', 'WebFetch', 'mcp__telegram__*', 'mcp__my-chrome__*',
+const GLM_TOOLS = ['Read', 'Write', 'Edit', 'Glob', 'Grep', 'ToolSearch', 'Skill', 'WebSearch', 'WebFetch', 'mcp__telegram__*',
   // Google via local workspace-mcp — FULL services for topic sessions (owner, 2026-11-19: «تا‌پیک جدید
   // که میزنم دسترسی ندارن» — the old read-only list blocked doc/drive creation). Truly outward/irreversible
   // pieces stay denied below; everything else (calendar, docs, sheets, drive create, gmail READ) is allowed.
@@ -1648,9 +1738,9 @@ async function instant(cmd, arg, to, post) {
       // Delegate real powers to a guest: !grant <id|name> <scopes> (meetings = eyvan+cal).
       const [q, scopeList] = arg.split(/\s+(.+)/).map((x) => (x || '').trim());
       const gid = findGuestId(q || '');
-      if (!gid || !scopeList) { await reply('استفاده: `!grant <آیدی عددی یا اسم> <meetings|eyvan|cal>`\nاسمی که قبلاً به ربات پیام داده باشد یا در contacts.json باشد را می‌شناسد.'); return true; }
+      if (!gid || !scopeList) { await reply('استفاده: `!grant <آیدی عددی یا اسم> <meetings|eyvan|cal|parda>`\nاسمی که قبلاً به ربات پیام داده باشد یا در contacts.json باشد را می‌شناسد.'); return true; }
       const scopes = expandScopes(scopeList);
-      if (!scopes.length) { await reply('scope نمی‌شناسم. مجاز: `meetings` (=اتاق+تقویم)، `eyvan`، `cal`'); return true; }
+      if (!scopes.length) { await reply('scope نمی‌شناسم. مجاز: `meetings` (=اتاق+تقویم)، `eyvan`، `cal`، `parda` (دیتابیس پردا)'); return true; }
       const g = grants(); g[gid] = { name: (state.guests?.[gid]?.name || q), scopes, by: 'owner', at: new Date().toISOString() };
       saveGrants(g);
       await reply(`✅ مجوز «${scopes.join(' + ')}» به ${g[gid].name} (${gid}) داده شد. از پیام بعدی‌اش در ربات، همان اختیارات را دارد (اتاق‌ها با ACTION، تقویم از مسیر خود من).`);
