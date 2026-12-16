@@ -280,3 +280,10 @@ In `claude -p` runs it loads a few seconds after start (tools appear via ToolSea
 - **Router ("مغز", 2026-10-31):** interactive chat messages are classified by difficulty and run on a matching model tier, so small talk burns cheap flash tokens and hard work gets a strong model. Tiers in state.router (ROUTER_DEFAULT): easy glm-5.3-flash / normal glm-5.3 / hard claude-opus-5-5. Classification: obvious small talk (greetings, thanks, test pings) matches local regex EASY_RE with no model call; everything else is one stateless claude -p --model glm-5.3-flash --tools '' one-shot that must answer EASY/NORMAL/HARD (25 s timeout, any failure -> normal; tested 2026-10-31: greeting/file-task/question classified correctly in 8-17 s). Scheduled jobs and slash commands skip the router and use state.model; messages with attachments are never easy. !router shows/changes tiers; !model <name> fixes one model and turns the router off. Active only while the chat backend is glm. Per-tier stats in state.router.stats (shown in !status and !router).
 
 - **vendors job (2026-11-01):** daily 09:00 report on the Basalam vendors/developers Telegram group (@salam_ecosystem, chat id -1003782599326). JOBS.vendors in bridge.mjs; schedule.json has "vendors": "09:00"; jobTopic routes it to the work topic. The job session crawls yesterday 00:00-24:00 local with get_history (limit 100, paged), then writes the Persian report itself (no subagent; telegram MCP is read-only).
+
+### Hermes campaigns from a sheet (2026-12-16)
+- The owner can send a sheet (xlsx/csv) of vendors/users plus the copy in any topic and ask for a Hermes push/chat campaign.
+  The brain uses skill `hermes-campaign` (`~/.claude/skills/hermes-campaign/run.py`): maps any ID to user_id, builds and uploads
+  the audience file, creates DRAFT one-time campaigns in Hermes team 538 «سلام چک اوت» through the owner's Chrome (Kimi WebBridge),
+  verifies them and replies with the draft links. Never sends or test-sends without the owner's explicit OK in the chat.
+  If Chrome is not logged in to Hermes, it asks the owner to log in (no OTP flow).
